@@ -87,7 +87,7 @@ Contributors:
 #endif
 #include <driver/spi_master.h>
 // Whether flash encryption is enabled (decides whether external RAM may be a DMA source). On IDF 6,
-// esp_flash_encrypt.h is not visible outside its component; the replacement API is in efuse.
+// esp_flash_encryption_enabled() is deprecated; the replacement API is in efuse.
 #if defined ( ESP_IDF_VERSION ) && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0) && __has_include(<esp_efuse.h>)
  #include <esp_efuse.h>
  #define LGFX_FLASH_ENCRYPTION_ENABLED() esp_efuse_is_flash_encryption_enabled()
@@ -223,7 +223,6 @@ namespace lgfx
   // Keep the compiler from moving writes to descriptors and CONF buffers read by DMA after the register write
   // that starts DMA (IDF's dma_descriptor_t fields are not volatile).
   static inline void dma_desc_fence(void) { __asm__ __volatile__ ("" ::: "memory"); }
-
 
 #if defined (LGFX_SPI_CLOCK_TAKEOVER)
 #pragma GCC diagnostic push
@@ -877,11 +876,12 @@ namespace lgfx
     *spi_cmd_reg = SPI_EXECUTE;      // exec SPI
     if (0 == length) return;
 
-    uint32_t regbuf[7] = { regbuf0, regbuf1, regbuf2, regbuf0, regbuf1, regbuf2, regbuf0 } ;
-
-    // copy to SPI buffer register
-    memcpy((void*)&spi_w0_reg[3], regbuf, 24);
-    memcpy((void*)&spi_w0_reg[9], regbuf, 28);
+    // fill W3..W15 with the same 12-byte pattern while W0..W2 are being sent
+    spi_w0_reg[ 3] = regbuf0; spi_w0_reg[ 4] = regbuf1; spi_w0_reg[ 5] = regbuf2;
+    spi_w0_reg[ 6] = regbuf0; spi_w0_reg[ 7] = regbuf1; spi_w0_reg[ 8] = regbuf2;
+    spi_w0_reg[ 9] = regbuf0; spi_w0_reg[10] = regbuf1; spi_w0_reg[11] = regbuf2;
+    spi_w0_reg[12] = regbuf0; spi_w0_reg[13] = regbuf1; spi_w0_reg[14] = regbuf2;
+    spi_w0_reg[15] = regbuf0;
 
     // limit = 64Byte / depth_bytes;
     // When 24bit color, 504 bits out of 512bit buffer are used.
@@ -969,7 +969,7 @@ namespace lgfx
     dc_control(true);
     set_write_len(len * bytes << 3);
 
-    memcpy((void*)spi_w0_reg, regbuf, (len * bytes + 3) & (~3));
+    wreg_write_words(spi_w0_reg, regbuf, (len * bytes + 3) >> 2);
 
     exec_spi();
     if (0 == length) return;
@@ -978,7 +978,7 @@ namespace lgfx
     param->fp_copy(regbuf, 0, limit, param);
     wait_spi();
     set_write_len(limit * bytes << 3);
-    memcpy((void*)spi_w0_reg, regbuf, limit * bytes);
+    wreg_write_words(spi_w0_reg, regbuf, (limit * bytes + 3) >> 2);
     exec_spi();
 
 
@@ -986,7 +986,7 @@ namespace lgfx
     {
       param->fp_copy(regbuf, 0, limit, param);
       wait_spi();
-      memcpy((void*)spi_w0_reg, regbuf, limit * bytes);
+      wreg_write_words(spi_w0_reg, regbuf, (limit * bytes + 3) >> 2);
       exec_spi();
     }
 
@@ -1006,7 +1006,7 @@ namespace lgfx
     dc_control(true);
     set_write_len(len * bytes << 3);
 
-    memcpy((void*)&spi_w0_reg[highpart], regbuf, (len * bytes + 3) & (~3));
+    wreg_write_words(&spi_w0_reg[highpart], regbuf, (len * bytes + 3) >> 2);
     if (highpart) *_spi_user_reg = user_reg | SPI_USR_MOSI_HIGHPART;
     exec_spi();
     if (0 == (length -= len)) return;
@@ -1014,7 +1014,7 @@ namespace lgfx
     for (; length; length -= limit)
     {
       param->fp_copy(regbuf, 0, limit, param);
-      memcpy((void*)&spi_w0_reg[highpart ^= 0x08], regbuf, limit * bytes);
+      wreg_write_words(&spi_w0_reg[highpart ^= 0x08], regbuf, (limit * bytes + 3) >> 2);
       uint32_t user = user_reg;
       if (highpart) user |= SPI_USR_MOSI_HIGHPART;
       if (len != limit)
@@ -1051,19 +1051,9 @@ namespace lgfx
 
     if (length <= 64)
     {
-      auto spi_w0_reg = _spi_w0_reg;
-      auto aligned_len = (length + 3) & (~3);
-      length <<= 3;
       dc_control(dc);
-      set_write_len(length);
-#if defined ( CONFIG_IDF_TARGET_ESP32P4 )
-// P4のペリフェラルレジスタへのmemcpyはうまく動作しないので処理を分岐する
-      for (int i = 0; i < aligned_len >> 2; ++i) {
-        spi_w0_reg[i] = ((uint32_t*)data)[i];
-      }
-#else
-      memcpy((void*)spi_w0_reg, data, aligned_len);
-#endif
+      set_write_len(length << 3);
+      wreg_write_bytes(_spi_w0_reg, data, length);
       exec_spi();
       return;
     }
@@ -1171,7 +1161,7 @@ label_start:
             exec_spi();
           } while (length -= ((SPI_MS_DATA_BITLEN + 1) >> 3));
         }
-#elif defined ( CONFIG_IDF_TARGET_ESP32 ) || !defined ( CONFIG_IDF_TARGET )
+#elif defined ( CONFIG_IDF_TARGET_ESP32 ) || defined ( CONFIG_IDF_TARGET_ESP32S2 ) || !defined ( CONFIG_IDF_TARGET )
         auto dma_conf_reg = reg(SPI_DMA_CONF_REG(_spi_port));
         auto dma_conf = *dma_conf_reg & ~(SPI_OUT_DATA_BURST_EN | SPI_AHBM_RST | SPI_AHBM_FIFO_RST | SPI_OUT_RST);
         *dma_conf_reg = dma_conf | SPI_AHBM_RST | SPI_AHBM_FIFO_RST | SPI_OUT_RST;
@@ -1217,9 +1207,7 @@ label_start:
     dc_control(dc);
     set_write_len(len << 3);
 
-    for (int i = 0; i < (len + 3) >> 2; ++i) {
-      spi_w0_reg[i] = regbuf[i];
-    }
+    wreg_write_words(spi_w0_reg, regbuf, (len + 3) >> 2);
 
     exec_spi();
     if (0 == (length -= len)) return;
@@ -1228,9 +1216,7 @@ label_start:
     memcpy(regbuf, data, limit);
     wait_spi();
     set_write_len(limit << 3);
-    for (int i = 0; i < limit >> 2; ++i) {
-      spi_w0_reg[i] = regbuf[i];
-    }
+    wreg_write_words(spi_w0_reg, regbuf, limit >> 2);
 
     exec_spi();
     if (0 == (length -= limit)) return;
@@ -1240,9 +1226,7 @@ label_start:
       data += limit;
       memcpy(regbuf, data, limit);
       wait_spi();
-      for (int i = 0; i < limit >> 2; ++i) {
-        spi_w0_reg[i] = regbuf[i];
-      }
+      wreg_write_words(spi_w0_reg, regbuf, limit >> 2);
       exec_spi();
     } while (0 != (length -= limit));
 
@@ -1260,7 +1244,7 @@ label_start:
     dc_control(dc);
     set_write_len(len << 3);
 
-    memcpy((void*)&spi_w0_reg[highpart], data, (len + 3) & (~3));
+    wreg_write_bytes(&spi_w0_reg[highpart], data, len);
     if (highpart) *_spi_user_reg = user_reg | SPI_USR_MOSI_HIGHPART;
     exec_spi();
     if (0 == (length -= len)) return;
@@ -1268,7 +1252,7 @@ label_start:
     for (; length; length -= limit)
     {
       data += len;
-      memcpy((void*)&spi_w0_reg[highpart ^= 0x08], data, limit);
+      wreg_write_bytes(&spi_w0_reg[highpart ^= 0x08], data, limit);
       uint32_t user = user_reg;
       if (highpart) user |= SPI_USR_MOSI_HIGHPART;
       if (len != limit)
@@ -1466,7 +1450,7 @@ label_start:
         exec_spi();
       } while (length -= ((SPI_MS_DATA_BITLEN + 1) >> 3));
     }
-#elif defined ( CONFIG_IDF_TARGET_ESP32 ) || !defined ( CONFIG_IDF_TARGET )
+#elif defined ( CONFIG_IDF_TARGET_ESP32 ) || defined ( CONFIG_IDF_TARGET_ESP32S2 ) || !defined ( CONFIG_IDF_TARGET )
     auto dma_conf_reg = reg(SPI_DMA_CONF_REG(_spi_port));
     auto dma_conf = *dma_conf_reg & ~(SPI_OUT_DATA_BURST_EN | SPI_AHBM_RST | SPI_AHBM_FIFO_RST | SPI_OUT_RST);
     dma_conf |= SPI_OUTDSCR_BURST_EN;
@@ -1594,9 +1578,7 @@ label_start:
         if (0 == (length -= len1)) {
           len2 = len1;
           wait_spi();
-          uint8_t tmp[32];
-          memcpy(tmp, (void*)spi_w0_reg, (len2 + 3) & ~3u);
-          memcpy(dst, tmp, len2);
+          wreg_read_bytes(dst, spi_w0_reg, len2);
         } else {
           if (length < len1) {
             len1 = length;
@@ -1605,7 +1587,7 @@ label_start:
           } else {
             wait_spi();
           }
-          memcpy(dst, (void*)spi_w0_reg, (len2 + 3) & ~3u);
+          wreg_read_bytes(dst, spi_w0_reg, len2);
           exec_spi();
         }
         dst += len2;
@@ -1634,7 +1616,7 @@ label_start:
           *_spi_user_reg = user;
           exec_spi();
         }
-        memcpy(dst, (void*)&spi_w0_reg[highpart ^= 8], (len2+3)&~3u);
+        wreg_read_bytes(dst, &spi_w0_reg[highpart ^= 8], len2);
         dst += len2;
       } while (length);
 
@@ -1664,7 +1646,7 @@ label_start:
       if (0 == (length -= len1)) {
         len2 = len1;
         wait_spi();
-        memcpy(regbuf, (void*)spi_w0_reg, ((len2 * len_read_pixel >> 3) + 3) & ~3);
+        wreg_read_bytes(regbuf, spi_w0_reg, ((len2 * len_read_pixel >> 3) + 3) & ~3);
       } else {
         if (length < len1) {
           len1 = length;
@@ -1673,7 +1655,7 @@ label_start:
         } else {
           wait_spi();
         }
-        memcpy(regbuf, (void*)spi_w0_reg, ((len2 * len_read_pixel >> 3) + 3) & ~3);
+        wreg_read_bytes(regbuf, spi_w0_reg, ((len2 * len_read_pixel >> 3) + 3) & ~3);
         exec_spi();
       }
       param->src_x = 0;
@@ -1702,7 +1684,7 @@ label_start:
         *_spi_user_reg = user;
         exec_spi();
       }
-      memcpy(regbuf, (void*)&spi_w0_reg[highpart ^= 8], ((len2 * len_read_pixel >> 3)+3)&~3u);
+      wreg_read_bytes(regbuf, &spi_w0_reg[highpart ^= 8], ((len2 * len_read_pixel >> 3)+3)&~3u);
       param->src_x = 0;
       dstindex = param->fp_copy(dst, dstindex, dstindex + len2, param);
     } while (length);

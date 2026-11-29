@@ -40,6 +40,18 @@ Contributors:
 #include <driver/spi_common.h>
 #include <driver/spi_master.h>
 #include <driver/rtc_io.h>
+#if !LGFX_GPIO_RTC_INDEPENDENT
+ #if __has_include(<hal/rtc_io_periph.h>)
+  #include <hal/rtc_io_periph.h>
+ #elif __has_include(<soc/rtc_io_periph.h>)
+  #include <soc/rtc_io_periph.h>
+ #else
+  #include <soc/rtc_periph.h>
+ #endif
+ // Internal SDK symbol present in IDF v3.3 through v6.1; share rtc_io.c's lock
+ // so restoring one pad cannot overwrite another pad's concurrent RTC update.
+ extern "C" portMUX_TYPE rtc_spinlock;
+#endif
 #include <soc/rtc.h>
 #include <soc/soc.h>
 #if __has_include(<soc/hp_sys_clkrst_reg.h>)
@@ -106,18 +118,6 @@ Contributors:
 
 #if __has_include(<esp_arduino_version.h>)
  #include <esp_arduino_version.h>
-#endif
-
-// Whether the digital pads (pulls in IO_MUX) work independently of the RTC IO
-// domain; only the plain ESP32 needs the RTC-domain path for RTC-capable pins.
-// ESP-IDF v6 removed the SOC_GPIO_SUPPORT_RTC_INDEPENDENT macro, so derive
-// the value from the build target when it is absent.
-#if defined (SOC_GPIO_SUPPORT_RTC_INDEPENDENT)
- #define LGFX_GPIO_RTC_INDEPENDENT SOC_GPIO_SUPPORT_RTC_INDEPENDENT
-#elif defined (CONFIG_IDF_TARGET) && !defined (CONFIG_IDF_TARGET_ESP32)
- #define LGFX_GPIO_RTC_INDEPENDENT 1
-#else
- #define LGFX_GPIO_RTC_INDEPENDENT 0
 #endif
 
 // Define LP-I2C availability before the GPIO helpers: board detection may
@@ -188,6 +188,11 @@ Contributors:
 
 #if __has_include(<soc/i2c_periph.h>)
  #include <soc/i2c_periph.h>
+#endif
+// lp_gpio_connect_*_signal(): routing an LP I2C port through the LP GPIO matrix (ESP32-P4)
+#if defined ( SOC_LP_GPIO_MATRIX_SUPPORTED ) && SOC_LP_GPIO_MATRIX_SUPPORTED && __has_include(<driver/lp_io.h>)
+ #include <driver/lp_io.h>
+ #define LGFX_LP_GPIO_MATRIX 1
 #endif
 
 #if defined (SOC_GDMA_SUPPORTED)  // for C3/S3
@@ -267,6 +272,72 @@ namespace lgfx
   // Register access helpers shared with the other esp32*/ implementation files (this file is included first).
   static __attribute__ ((always_inline)) inline void writereg(uint32_t addr, uint32_t value) { *(volatile uint32_t*)addr = value; }
   static __attribute__ ((always_inline)) inline volatile uint32_t* reg(uint32_t addr) { return (volatile uint32_t *)ETS_UNCACHED_ADDR(addr); }
+
+  // The SPI data registers (W0..W15) only take 32-bit accesses: an 8- or 16-bit store does not keep the other bytes
+  // of the word, and an 8- or 16-bit load was observed to read 0 on ESP32-S3. memcpy() may copy the tail, or all of
+  // a copy with a misaligned pointer, byte by byte (it depends on the libc build, e.g.
+  // CONFIG_LIBC_OPTIMIZED_MISALIGNED_ACCESS), and on RISC-V chips it may use a misaligned load, which faults on the
+  // registers. These helpers are used instead.
+  // The register side stays volatile so the compiler cannot turn the loops back into a memcpy() call.
+  typedef uint32_t __attribute__((__may_alias__)) wreg_word_t;
+
+  // Copy `words` 32-bit words from a 4-byte aligned source.
+  __attribute__((always_inline)) static inline void wreg_write_words(volatile uint32_t* dst, const wreg_word_t* src, size_t words)
+  {
+    for (; words >= 4; words -= 4, dst += 4, src += 4)
+    {
+      uint32_t a0 = src[0], a1 = src[1], a2 = src[2], a3 = src[3];
+      // Keep the four loads ahead of the four stores (interleaved loads and register stores are slower).
+      __asm__ __volatile__ ("" : "+r"(a0), "+r"(a1), "+r"(a2), "+r"(a3));
+      dst[0] = a0; dst[1] = a1; dst[2] = a2; dst[3] = a3;
+    }
+    for (; words; --words) { *dst++ = *src++; }
+  }
+
+  // Copy `len` bytes from any source. The last word is padded with whatever follows in the source word; those bytes
+  // are past the transfer length and are not sent. Only aligned words that hold at least one source byte are read.
+  __attribute__((always_inline)) static inline void wreg_write_bytes(volatile uint32_t* dst, const void* src, size_t len)
+  {
+    size_t words = (len + 3) >> 2;
+    uintptr_t s = (uintptr_t)src;
+    auto sp = (const wreg_word_t*)(s & ~(uintptr_t)3);
+    uint32_t sh = (s & 3) << 3;
+    if (sh == 0) { wreg_write_words(dst, sp, words); return; }
+    if (len == 0) { return; }
+    auto last = (const wreg_word_t*)((s + len - 1) & ~(uintptr_t)3);
+    uint32_t cur = *sp++;
+    for (; sp <= last; ++sp)
+    {
+      uint32_t next = *sp;
+      *dst++ = (cur >> sh) | (next << (32 - sh));
+      cur = next;
+      --words;
+    }
+    if (words) { *dst = cur >> sh; }
+  }
+
+  // Copy `len` bytes from the registers to a 4-byte aligned destination.
+  __attribute__((always_inline)) static inline void wreg_read_aligned(uint32_t* dst, const volatile uint32_t* src, size_t len)
+  {
+    auto wp = (wreg_word_t*)dst;
+    for (; len >= 16; len -= 16, wp += 4, src += 4)
+    {
+      uint32_t a0 = src[0], a1 = src[1], a2 = src[2], a3 = src[3];
+      wp[0] = a0; wp[1] = a1; wp[2] = a2; wp[3] = a3;
+    }
+    for (; len >= 4; len -= 4) { *wp++ = *src++; }
+    if (len) { uint32_t v = *src; memcpy(wp, &v, len); }
+  }
+
+  // Copy `len` (up to 64) bytes from the registers to any destination. Only the words that hold the `len` bytes are read.
+  // A misaligned destination goes through an aligned buffer, which is faster than storing each word with memcpy().
+  __attribute__((always_inline)) static inline void wreg_read_bytes(void* dst, const volatile uint32_t* src, size_t len)
+  {
+    if (((uintptr_t)dst & 3) == 0) { wreg_read_aligned((uint32_t*)dst, src, len); return; }
+    uint32_t tmp[16];
+    wreg_read_aligned(tmp, src, len);
+    memcpy(dst, tmp, len);
+  }
 #pragma GCC diagnostic pop
 
   // ------- func_in_sel detect -------
@@ -687,6 +758,24 @@ namespace lgfx
 #endif
     }
 
+#if !LGFX_GPIO_RTC_INDEPENDENT
+    static bool rtc_pad_register(size_t pin_num, volatile uint32_t*& reg, uint32_t& mask)
+    {
+      if (pin_num >= GPIO_NUM_MAX) { return false; }
+#if __has_include(<hal/rtc_io_periph.h>) || __has_include(<soc/rtc_io_periph.h>)
+      const int rtc_num = rtc_io_num_map[pin_num];
+      if (rtc_num < 0) { return false; }
+      const auto& desc = rtc_io_desc[rtc_num];
+#else
+      const auto& desc = rtc_gpio_desc[pin_num];
+#endif
+      if (!desc.reg) { return false; }
+      reg = reinterpret_cast<volatile uint32_t*>(desc.reg);
+      mask = desc.mux | desc.ie | desc.pullup | desc.pulldown;
+      return true;
+    }
+#endif
+
     pin_backup_t::pin_backup_t(int pin_num)
     : _pin_num { static_cast<gpio_num_t>(pin_num) }
     {
@@ -696,6 +785,11 @@ namespace lgfx
     void pin_backup_t::backup(void)
     {
       auto pin_num = (size_t)_pin_num;
+#if !LGFX_GPIO_RTC_INDEPENDENT
+      volatile uint32_t* rtc_reg;
+      uint32_t rtc_mask;
+      _rtc_reg = rtc_pad_register(pin_num, rtc_reg, rtc_mask) ? *rtc_reg & rtc_mask : 0;
+#endif
       if (pin_num < GPIO_NUM_MAX)
       {
         _io_mux_gpio_reg   = *reinterpret_cast<uint32_t*>(_lgfx_io_mux_reg(pin_num));
@@ -744,6 +838,9 @@ namespace lgfx
           && _gpio_enable       == current._gpio_enable
           && _gpio_out          == current._gpio_out
           && _in_func_num       == current._in_func_num
+#if !LGFX_GPIO_RTC_INDEPENDENT
+          && _rtc_reg           == current._rtc_reg
+#endif
           && ((uint16_t)_in_func_num >= 256
            || _gpio_func_in_reg == current._gpio_func_in_reg);
     }
@@ -768,6 +865,26 @@ namespace lgfx
         // as it takes to reach the latch below.
         *gpio_enable_w1tc = pin_mask;
         *(_gpio_out ? get_gpio_hi_reg(_pin_num) : get_gpio_lo_reg(_pin_num)) = pin_mask;
+
+#if !LGFX_GPIO_RTC_INDEPENDENT
+        volatile uint32_t* rtc_reg;
+        uint32_t rtc_mask;
+        if (rtc_pad_register(pin_num, rtc_reg, rtc_mask)) {
+          // Return RTC ownership after stopping digital output and restoring its
+          // latch; an RTC-owned pad stays disconnected during digital restore.
+#ifdef portENTER_CRITICAL_SAFE
+          portENTER_CRITICAL_SAFE(&rtc_spinlock);
+#else
+          portENTER_CRITICAL(&rtc_spinlock);
+#endif
+          *rtc_reg = (*rtc_reg & ~rtc_mask) | _rtc_reg;
+#ifdef portEXIT_CRITICAL_SAFE
+          portEXIT_CRITICAL_SAFE(&rtc_spinlock);
+#else
+          portEXIT_CRITICAL(&rtc_spinlock);
+#endif
+        }
+#endif
 
   // ESP_LOGD("DEBUG","restore pin:%d ", pin_num);
   // ESP_LOGD("DEBUG","restore IO_MUX_GPIO0_REG          :%08x -> %08x ", *reinterpret_cast<uint32_t*>(GPIO_PIN_MUX_REG[pin_num]                 ), _io_mux_gpio_reg   );
@@ -962,6 +1079,18 @@ namespace lgfx
         buscfg.isr_cpu_id = INTR_CPU_ID_AUTO;
   #endif
 #endif
+#if defined (ARDUINO) && defined ( PCR_SPI2_CLKM_CONF_REG )
+        // Arduino SPI computes its dividers for the clock source it selected, but the ESP-IDF master
+        // driver selects another source when the first device is added (PLL on the ESP32-C6 / C61 in
+        // ESP-IDF 5.x), so the actual SCLK would differ from what Arduino computed.
+        // Put back the source Arduino selected; transactions here read the current source anyway.
+        constexpr uint32_t clkm_mask = PCR_SPI2_CLKM_SEL_M
+ #if defined ( PCR_SPI2_CLKM_DIV_NUM_M )
+                                     | PCR_SPI2_CLKM_DIV_NUM_M
+ #endif
+                                     ;
+        const uint32_t saved_clkm = REG_READ(PCR_SPI2_CLKM_CONF_REG) & clkm_mask;
+#endif
         if (ESP_OK != spi_bus_initialize(static_cast<spi_host_device_t>(spi_host), &buscfg, dma_channel))
         {
           ESP_LOGW("LGFX", "Failed to spi_bus_initialize. ");
@@ -976,6 +1105,12 @@ namespace lgfx
         if (ESP_OK != spi_bus_add_device(static_cast<spi_host_device_t>(spi_host), &devcfg, &_spi_dev_handle[spi_host])) {
           ESP_LOGW("LGFX", "Failed to spi_bus_add_device. ");
         }
+#if defined (ARDUINO) && defined ( PCR_SPI2_CLKM_CONF_REG )
+        if (spi_host == SPI2_HOST && _spi_handle[spi_host] != nullptr)
+        {
+          REG_WRITE(PCR_SPI2_CLKM_CONF_REG, (REG_READ(PCR_SPI2_CLKM_CONF_REG) & ~clkm_mask) | saved_clkm);
+        }
+#endif
       }
 
       clear_open_drain({ spi_sclk, spi_mosi, spi_miso });
@@ -1209,7 +1344,7 @@ namespace lgfx
       uint32_t spi_port = (spi_host + 1);
       (void)spi_port;
       if (len > 64) len = 64;
-      memcpy(reinterpret_cast<void*>(SPI_W0_REG(spi_port)), data, (len + 3) & ~3);
+      wreg_write_bytes(reinterpret_cast<volatile uint32_t*>(SPI_W0_REG(spi_port)), data, len);
       writereg(SPI_MOSI_DLEN_REG(spi_port), (len << 3) - 1);
       writereg(SPI_CMD_REG(      spi_port), SPI_EXECUTE);
       while (*reg(SPI_CMD_REG(spi_port)) & SPI_USR);
@@ -1225,12 +1360,12 @@ namespace lgfx
       uint32_t spi_port = (spi_host + 1);
       (void)spi_port;
       if (len > 64) len = 64;
-      memcpy(reinterpret_cast<void*>(SPI_W0_REG(spi_port)), data, (len + 3) & ~3);
+      wreg_write_bytes(reinterpret_cast<volatile uint32_t*>(SPI_W0_REG(spi_port)), data, len);
       writereg(SPI_MOSI_DLEN_REG(spi_port), (len << 3) - 1);
       writereg(SPI_CMD_REG(      spi_port), SPI_EXECUTE);
       while (*reg(SPI_CMD_REG(spi_port)) & SPI_USR);
 
-      memcpy(data, reinterpret_cast<const void*>(SPI_W0_REG(spi_port)), len);
+      wreg_read_bytes(data, reinterpret_cast<const volatile uint32_t*>(SPI_W0_REG(spi_port)), len);
     }
   }
 
@@ -1344,15 +1479,23 @@ namespace lgfx
 
     /// Hardware FIFO depth of this port. The low power I2C has a shallower FIFO than the
     /// normal one, so this cannot be a single constant for the whole chip.
+    /// ESP-IDF 6.0 moved the depths from soc_caps.h (SOC_*) to hal/i2c_ll.h (I2C_LL_*).
     static inline uint32_t getFifoLen(int i2c_port)
     {
 #if LGFX_LP_I2C_NUM > 0 && defined ( SOC_LP_I2C_FIFO_LEN )
       if (isLpPort(i2c_port)) { return SOC_LP_I2C_FIFO_LEN; }
+#elif LGFX_LP_I2C_NUM > 0 && defined ( I2C_LL_LP_FIFO_LEN )
+      if (isLpPort(i2c_port)) { return I2C_LL_LP_FIFO_LEN; }
+#elif LGFX_LP_I2C_NUM > 0
+      // Falling back to the HP depth would overrun the shallower LP FIFO without any error.
+ #error "LP I2C FIFO depth is unknown: neither SOC_LP_I2C_FIFO_LEN nor I2C_LL_LP_FIFO_LEN is defined"
 #else
       (void)i2c_port;
 #endif
 #if defined ( SOC_I2C_FIFO_LEN )
       return SOC_I2C_FIFO_LEN;
+#elif defined ( I2C_LL_FIFO_LEN )
+      return I2C_LL_FIFO_LEN;
 #else
       return 32;
 #endif
@@ -1435,6 +1578,20 @@ namespace lgfx
 #endif
     }
 
+#if LGFX_LP_I2C_NUM > 0
+    /// Resets the low power I2C controller. The HP reset cannot do it: i2c_ll_reset_register()
+    /// indexes the PCR I2C array by port number on some SoCs (e.g. ESP32-C5), which is out of
+    /// range for the LP port, and periph_module_reset() only knows the HP controllers.
+    /// The reset register is shared with other LP peripherals, so take the lock as ESP-IDF does.
+    static void lp_i2c_periph_reset(int i2c_num)
+    {
+      PERIPH_RCC_ATOMIC() {
+        lp_i2c_ll_reset_register(i2c_num - LGFX_HP_I2C_NUM);
+        (void)__DECLARE_RCC_ATOMIC_ENV;
+      }
+    }
+#endif
+
 #if defined ( I2C_CLOCK_SRC_ATOMIC )
     __attribute__ ((unused))
     static void i2c_periph_enable(int i2c_num)
@@ -1468,15 +1625,7 @@ namespace lgfx
     static void i2c_periph_reset(int i2c_num)
     {
 #if LGFX_LP_I2C_NUM > 0
-      if (isLpPort(i2c_num))
-      { // The HP i2c_ll_reset_register() indexes the PCR I2C array by port number on some SoCs
-        // (e.g. ESP32-C5), which is out of range for the LP port, so use the LP-specific function
-        LGFX_RCC_NO_ATOMIC() {
-          lp_i2c_ll_reset_register(i2c_num - LGFX_HP_I2C_NUM);
-          (void)__DECLARE_RCC_ATOMIC_ENV;
-        }
-        return;
-      }
+      if (isLpPort(i2c_num)) { lp_i2c_periph_reset(i2c_num); return; }
 #endif
       I2C_RCC_ATOMIC() {
         i2c_ll_reset_register(i2c_num);
@@ -1501,6 +1650,9 @@ namespace lgfx
     __attribute__ ((unused))
     static void i2c_periph_reset(int i2c_num)
     {
+#if LGFX_LP_I2C_NUM > 0
+      if (isLpPort(i2c_num)) { lp_i2c_periph_reset(i2c_num); return; }
+#endif
       auto mod = getPeriphModule(i2c_num);
       periph_module_reset(mod);
     }
@@ -1575,6 +1727,8 @@ namespace lgfx
       gpio_num_t pin_scl = (gpio_num_t)-1;
       gpio_num_t pin_sda = (gpio_num_t)-1;
       uint8_t wait_ack_stage = 0;   // 0:Not waiting. / 1:Waiting after addressing. / 2:Waiting during data transmission.
+      bool check_ack = true;
+      bool last_read_acked = false; // the last read ended with an ACK, so the slave still drives SDA for the next byte
       bool initialized = false;
       bool foreign_bus = false;     // the port was already open through the platform driver when init() ran: shared, not owned
       uint32_t freq = 0;
@@ -1702,7 +1856,7 @@ namespace lgfx
 #endif
     }
 
-    static void i2c_set_cmd(i2c_dev_t* dev, uint8_t index, uint8_t op_code, uint8_t byte_num, bool flg_nack = false)
+    static void i2c_set_cmd(i2c_dev_t* dev, uint8_t index, uint8_t op_code, uint8_t byte_num, bool flg_nack = false, bool check_ack = true)
     {
 /*
       typeof(dev->command[0]) cmd;
@@ -1713,10 +1867,8 @@ namespace lgfx
       dev->command[index].val = cmd.val;
 */
       uint32_t cmd_val = byte_num
-                            | (( op_code == i2c_cmd_write
-                              || op_code == i2c_cmd_stop)
-                              ? 0x100 : 0)  // writeおよびstop時はACK_ENを有効にする;
-                            | op_code << 11 ;
+                       | ((check_ack && (op_code == i2c_cmd_write || op_code == i2c_cmd_stop)) ? 0x100 : 0)
+                       | (op_code << 11);
       if (flg_nack && op_code == i2c_cmd_read) {
         cmd_val |= (1 << 10); // ACK_VALUE (set NACK)
       }
@@ -1733,6 +1885,52 @@ namespace lgfx
 #endif
     }
 
+// Without driver/lp_io.h, a chip that routes LP I2C through the LP GPIO matrix keeps the pads
+// on the LP side, as before.
+#if LGFX_LP_I2C_NUM > 0 && SOC_RTCIO_INPUT_OUTPUT_SUPPORTED \
+ && (!(defined ( SOC_LP_GPIO_MATRIX_SUPPORTED ) && SOC_LP_GPIO_MATRIX_SUPPORTED) || defined ( LGFX_LP_GPIO_MATRIX ))
+ #define LGFX_LP_I2C_LEND_PADS 1
+    /// Whether the ESP-IDF driver accepts these pins for the low power port.
+    static bool lp_pads_accepted(const gpio_num_t sda, const gpio_num_t scl)
+    {
+      if (!rtc_gpio_is_valid_gpio(sda) || !rtc_gpio_is_valid_gpio(scl)) { return false; }
+ #if !defined ( LGFX_LP_GPIO_MATRIX ) && defined ( LP_I2C_SDA_IOMUX_PAD ) && defined ( LP_I2C_SCL_IOMUX_PAD )
+      // Without the LP GPIO matrix the controller reaches one fixed pair only.
+      if (sda != LP_I2C_SDA_IOMUX_PAD || scl != LP_I2C_SCL_IOMUX_PAD) { return false; }
+ #endif
+      return true;
+    }
+
+    /// Hands the pads of an open low power port back to the low power I2C controller after
+    /// i2c_stop() borrowed them. Same steps as the ESP-IDF LP pin setup, ordered like init():
+    /// releasing the pads also turned their LP IO clock off, and SDA must not become LP IO
+    /// before its latch is high, or the bus would see a false START.
+    static void lp_pads_return(const int i2c_port, const gpio_num_t sda, const gpio_num_t scl)
+    {
+      rtc_gpio_init(scl);  // turns the LP IO clock back on for the registers below
+      rtc_gpio_set_direction(sda, RTC_GPIO_MODE_INPUT_OUTPUT_OD);
+      rtc_gpio_set_direction(scl, RTC_GPIO_MODE_INPUT_OUTPUT_OD);
+      rtc_gpio_pulldown_dis(sda);
+      rtc_gpio_pulldown_dis(scl);
+      rtc_gpio_pullup_en(sda);
+      rtc_gpio_pullup_en(scl);
+      rtc_gpio_set_level(sda, 1);
+      rtc_gpio_set_level(scl, 1);
+      rtc_gpio_init(sda);
+ #if defined ( LGFX_LP_GPIO_MATRIX )
+      // The LP IO function selected above is the LP GPIO matrix: route the controller through it.
+      const auto& sig = i2c_periph_signal[i2c_port];
+      lp_gpio_connect_out_signal(sda, sig.sda_out_sig, false, false);
+      lp_gpio_connect_in_signal(sda, sig.sda_in_sig, false);
+      lp_gpio_connect_out_signal(scl, sig.scl_out_sig, false, false);
+      lp_gpio_connect_in_signal(scl, sig.scl_in_sig, false);
+ #else
+      rtc_gpio_iomux_func_sel(sda, i2c_periph_signal[i2c_port].iomux_func);
+      rtc_gpio_iomux_func_sel(scl, i2c_periph_signal[i2c_port].iomux_func);
+ #endif
+    }
+#endif
+
     static void i2c_stop(int i2c_port)
     {
       static constexpr int I2C_CLR_BUS_HALF_PERIOD_US = 2;
@@ -1741,6 +1939,19 @@ namespace lgfx
       gpio_num_t sda_io = i2c_context[i2c_port].pin_sda;
       gpio_num_t scl_io = i2c_context[i2c_port].pin_scl;
       gpio::pin_backup_t backup_pins[] = { sda_io, scl_io };
+
+#if defined ( LGFX_LP_I2C_LEND_PADS )
+      // The pads of an open low power port are routed through the low power IO domain, out of
+      // reach of the GPIO writes below: lend them to the normal GPIO while the bus is cleared.
+      const bool lp_lent = isLpPort(i2c_port) && (i2c_context[i2c_port].i2c_bus_handle != nullptr);
+      if (lp_lent)
+      {
+        gpio::release_lp_pad(sda_io);
+        gpio::release_lp_pad(scl_io);
+        pinMode(sda_io, pin_mode_t::input_pullup);  // selects the GPIO function of the pads
+        pinMode(scl_io, pin_mode_t::input_pullup);
+      }
+#endif
 
       gpio_set_level(sda_io, 1);
       gpio_set_direction(sda_io, GPIO_MODE_INPUT_OUTPUT_OD);
@@ -1768,6 +1979,9 @@ namespace lgfx
       i2c_periph_reset(i2c_port);
 #endif
       for (auto &bup : backup_pins) { bup.restore(); }
+#if defined ( LGFX_LP_I2C_LEND_PADS )
+      if (lp_lent) { lp_pads_return(i2c_port, sda_io, scl_io); }
+#endif
     }
 
     /// Minimum time a transfer may stall (clock stretching or a wedged bus)
@@ -1871,12 +2085,16 @@ namespace lgfx
 
       if (flg_stop || res.has_error())
       {
+        // A read is normally closed by i2c_stop(), which ends it with a STOP driven through the
+        // GPIO. On a low power port the controller sends that STOP instead: i2c_stop() would
+        // first have to take its pads from the low power IO domain and hand them back after.
+        const bool force_stop_read = (i2c_context[i2c_port].state == i2c_context_t::state_read) && !isLpPort(i2c_port);
         // After an error the peripheral may already be force-stopped; a normal STOP command then
         // never raises the completion interrupt and waits until the timeout, so take the force-stop path
 #if LGFX_I2C_REG_LAYOUT == 3
-        if (res.has_error() || i2c_context[i2c_port].state.has_error() || i2c_context[i2c_port].state == i2c_context_t::state_read || !int_raw.end_detect_int_raw)
+        if (res.has_error() || i2c_context[i2c_port].state.has_error() || force_stop_read || !int_raw.end_detect_int_raw)
 #else
-        if (res.has_error() || i2c_context[i2c_port].state.has_error() || i2c_context[i2c_port].state == i2c_context_t::state_read || !int_raw.end_detect)
+        if (res.has_error() || i2c_context[i2c_port].state.has_error() || force_stop_read || !int_raw.end_detect)
 #endif
         { // force stop
           // If state already holds an error, the bus was stopped where it was detected; do not stop
@@ -1888,8 +2106,20 @@ namespace lgfx
         }
         else
         {
-          i2c_set_cmd(dev, 0, i2c_cmd_stop, 0);
-          i2c_set_cmd(dev, 1, i2c_cmd_end, 0);
+          // A read that ended with an ACK leaves the slave driving SDA for the next byte, so the
+          // controller's STOP cannot be formed. On the low power port, which closes reads with
+          // that STOP, clock one more byte and NACK it first to make the slave release SDA.
+          // The slave prepared that byte when it received the ACK, so what this does to its read
+          // pointer or FIFO is up to the slave, as with any other way of ending the read here: one
+          // that commits the byte only once it is fully sent loses it.
+          // The NACK is sent by the controller, so it does not set the ACK error checked below.
+          const bool nack_before_stop = isLpPort(i2c_port)
+                                     && (i2c_context[i2c_port].state == i2c_context_t::state_read)
+                                     && i2c_context[i2c_port].last_read_acked;
+          uint8_t cmd_idx = 0;
+          if (nack_before_stop) { i2c_set_cmd(dev, cmd_idx++, i2c_cmd_read, 1, true); }
+          i2c_set_cmd(dev, cmd_idx++, i2c_cmd_stop, 0, false, i2c_context[i2c_port].check_ack);
+          i2c_set_cmd(dev, cmd_idx, i2c_cmd_end, 0);
           // Wake only on events that end the STOP; a NACK is evaluated after it completes.
           static constexpr uint32_t intmask_ = I2C_TIME_OUT_INT_RAW_M | I2C_ARBITRATION_LOST_INT_RAW_M | I2C_TRANS_COMPLETE_INT_RAW_M;
           updateDev(dev);
@@ -1911,6 +2141,13 @@ namespace lgfx
               i2c_stop(i2c_port);
             }
           }
+          if (nack_before_stop)
+          { // Discard the extra byte so the next read does not pick it up from the RX FIFO.
+            // This also runs after a failed STOP; the FIFO is then already empty if i2c_stop() reset the peripheral.
+            auto fifo_addr = getFifoAddr(i2c_port);
+            while (getRxFifoCount(dev)) { (void)*fifo_addr; }
+          }
+          i2c_context[i2c_port].last_read_acked = false;
 #if LGFX_I2C_REG_LAYOUT == 0
           if (res.has_value() && dev->int_raw.ack_err)
 #elif LGFX_I2C_REG_LAYOUT == 3
@@ -2141,11 +2378,45 @@ namespace lgfx
         return {};
       }
 
+#if defined ( LGFX_LP_I2C_LEND_PADS )
+      if (isLpPort(i2c_port))
+      {
+        // Refuse the pins the driver would refuse, before any pin is touched: otherwise the steps
+        // below set them to GPIO and move them to the LP side, and the failure path moves them back,
+        // which loses the routing they had (HP or LP).
+        if (!lp_pads_accepted(pin_sda, pin_scl)) { return cpp::fail(error_t::invalid_arg); }
+        // The routing of a previous run survives a reset and keeps the bus clearing below off
+        // the pads, while a peripheral cut off inside a byte may still hold SDA. The pads are
+        // routed to the controller again below. (see gpio::release_lp_pad)
+        gpio::release_lp_pad(pin_sda);
+        gpio::release_lp_pad(pin_scl);
+        pinMode(pin_sda, pin_mode_t::input_pullup);  // selects the GPIO function of the pads
+        pinMode(pin_scl, pin_mode_t::input_pullup);
+      }
+#endif
       i2c_stop(i2c_port);
 
 #if LGFX_LP_I2C_NUM > 0
       if (isLpPort(i2c_port))
       {
+ #if SOC_RTCIO_INPUT_OUTPUT_SUPPORTED
+        // The driver enables the open-drain output before it hands the pad to the peripheral, so
+        // a low output latch (the reset default) pulls SDA low for a few microseconds. On the bus
+        // that is a START + STOP without an address, after which some MCU based slaves do not
+        // answer for about 0.6 ms. Raise the latches first, in open-drain mode so that SDA is not
+        // driven high. rtc_gpio_init() turns on the LP IO clock these registers need; SCL takes it
+        // because SDA must not become LP IO until they are set. A low on SCL alone is harmless.
+        const bool lp_pads = rtc_gpio_is_valid_gpio(pin_sda) && rtc_gpio_is_valid_gpio(pin_scl);
+        if (lp_pads)
+        {
+          rtc_gpio_init(pin_scl);
+          rtc_gpio_set_direction(pin_sda, RTC_GPIO_MODE_INPUT_OUTPUT_OD);
+          rtc_gpio_set_direction(pin_scl, RTC_GPIO_MODE_INPUT_OUTPUT_OD);
+          rtc_gpio_set_level(pin_sda, 1);
+          rtc_gpio_set_level(pin_scl, 1);
+          rtc_gpio_init(pin_sda);
+        }
+ #endif
         i2c_master_bus_config_t bus_config;
         memset(&bus_config, 0, sizeof(i2c_master_bus_config_t));
         bus_config.i2c_port = i2c_port;
@@ -2160,6 +2431,13 @@ namespace lgfx
         if (ESP_OK != i2c_new_master_bus(&bus_config, &bus_handle))
         { // The pins of the low power port are constrained: they have to be LP IO, and on
           // the chips without an LP GPIO matrix they are a fixed pair.
+ #if SOC_RTCIO_INPUT_OUTPUT_SUPPORTED
+          if (lp_pads)
+          {
+            gpio::release_lp_pad(pin_sda);
+            gpio::release_lp_pad(pin_scl);
+          }
+ #endif
           return cpp::fail(error_t::invalid_arg);
         }
         i2c_context[i2c_port].i2c_bus_handle = bus_handle;
@@ -2250,13 +2528,13 @@ namespace lgfx
       if (i2c_addr <= I2C_7BIT_ADDR_MAX)
       { // 7bitアドレスの場合;
         *fifo_addr = i2c_addr << 1 | (read ? I2C_MASTER_READ : I2C_MASTER_WRITE);
-        i2c_set_cmd(dev, 1, i2c_cmd_write, 1);
+        i2c_set_cmd(dev, 1, i2c_cmd_write, 1, false, i2c_context[i2c_port].check_ack);
       }
       else
       { // 10bitアドレスの場合;
         *fifo_addr = 0xF0 | (i2c_addr>>8)<<1 | I2C_MASTER_WRITE;
         *fifo_addr =         i2c_addr;
-        i2c_set_cmd(dev, 1, i2c_cmd_write, 2);
+        i2c_set_cmd(dev, 1, i2c_cmd_write, 2, false, i2c_context[i2c_port].check_ack);
         if (read)
         { // 10bitアドレスのread要求の場合;
           *fifo_addr = 0xF0 | (i2c_addr>>8)<<1 | I2C_MASTER_READ;
@@ -2284,12 +2562,20 @@ namespace lgfx
 #endif
 
 #if defined ( I2C_FILTER_CFG_REG )
-        // dev->filter_cfg.scl_en = cycle > 64;
-        // dev->filter_cfg.scl_thres = 0;
-        // dev->filter_cfg.sda_en = cycle > 64;
-        // dev->filter_cfg.sda_thres = 0;
-
-        uint32_t val = (cycle > 64) ? (I2C_SCL_FILTER_EN | I2C_SDA_FILTER_EN) : 0;
+        // Input glitch filter: pulses shorter than the threshold (source clock cycles) are ignored.
+        // With a threshold of 0, on ESP32-C61 with a device whose ACK only reaches about half of VDD,
+        // the controller detected a STOP right after the ACK and left the command list. ESP-IDF also
+        // enables a threshold. The filter delay can lengthen the SCL high time when it approaches the
+        // SCL wait-high period (about 1/8 of the bit period with the register layout of ESP32-C61 and
+        // similar chips); about 1/16 of the bit period keeps that small. The filter stays disabled for
+        // bit periods of 64 source clock cycles or less (e.g. 400 kHz on an LP I2C port).
+        uint32_t val = 0;
+        if (cycle > 64)
+        {
+          uint32_t thres = std::min<uint32_t>(I2C_SCL_FILTER_THRES_V, cycle >> 4);
+          val = I2C_SCL_FILTER_EN | I2C_SDA_FILTER_EN
+              | (thres << I2C_SCL_FILTER_THRES_S) | (thres << I2C_SDA_FILTER_THRES_S);
+        }
         dev->filter_cfg.val = val;
         uint32_t scl_high_offset = ( val ? 8 : 7 );
 #if LGFX_I2C_HAS_CLK_CONF
@@ -2355,6 +2641,7 @@ namespace lgfx
       dev->int_clr.val = 0x1FFFF;
       dev->ctr.trans_start = 1;
       i2c_context[i2c_port].state = read ? i2c_context_t::state_t::state_read : i2c_context_t::state_t::state_write;
+      i2c_context[i2c_port].last_read_acked = false;
       i2c_context[i2c_port].wait_ack_stage = 1;
       return res;
     }
@@ -2521,7 +2808,7 @@ namespace lgfx
           ESP_LOGV("LGFX", "i2c write error : ack wait");
           break;
         }
-        i2c_set_cmd(dev, 0, i2c_cmd_write, len);
+        i2c_set_cmd(dev, 0, i2c_cmd_write, len, false, i2c_context[i2c_port].check_ack);
         i2c_set_cmd(dev, 1, i2c_cmd_end, 0);
         size_t idx = 0;
         do
@@ -2549,6 +2836,8 @@ namespace lgfx
       if (i2c_context[i2c_port].state != i2c_context_t::state_read) { return cpp::fail(error_t::mode_mismatch); }
       cpp::result<void, error_t> res {};
       if (!length) return res;
+      // Set again only when this read succeeds, so a failed read leaves no stale value behind.
+      i2c_context[i2c_port].last_read_acked = false;
 
       static constexpr uint32_t intmask = I2C_ACK_ERR_INT_RAW_M | I2C_TIME_OUT_INT_RAW_M | I2C_END_DETECT_INT_RAW_M | I2C_ARBITRATION_LOST_INT_RAW_M;
       const uint32_t rxfifo_limit = getFifoLen(i2c_port);
@@ -2626,6 +2915,7 @@ namespace lgfx
         } while (--len);
       } while (length);
 
+      if (res.has_value()) { i2c_context[i2c_port].last_read_acked = !last_nack; }
       return res;
     }
 
@@ -2636,6 +2926,25 @@ namespace lgfx
       res = writeBytes(i2c_port, writedata, writelen);
       auto last = endTransaction(i2c_port);
       return res.has_error() ? res : last;
+    }
+
+    cpp::result<void, error_t> transactionWriteIgnoreAck(int i2c_port, int addr, const uint8_t *writedata, uint8_t writelen, uint32_t freq)
+    {
+      if (i2c_port < 0 || i2c_port >= LGFX_HP_I2C_NUM) { return cpp::fail(error_t::invalid_arg); }
+      auto& ctx = i2c_context[i2c_port];
+      // Hold an outer recursive lock until the ACK policy is restored, even if
+      // error cleanup releases the transaction's own lock before returning.
+      ctx.lock();
+      if (ctx.owner.load() == xTaskGetCurrentTaskHandle())
+      {
+        ctx.unlock();
+        return cpp::fail(error_t::mode_mismatch);
+      }
+      ctx.check_ack = false;
+      auto res = transactionWrite(i2c_port, addr, writedata, writelen, freq);
+      ctx.check_ack = true;
+      ctx.unlock();
+      return res;
     }
 
     cpp::result<void, error_t> transactionRead(int i2c_port, int addr, uint8_t *readdata, uint8_t readlen, uint32_t freq)
