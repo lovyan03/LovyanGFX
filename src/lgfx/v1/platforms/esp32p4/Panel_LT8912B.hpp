@@ -103,8 +103,18 @@ namespace lgfx
     const config_detail_t& config_detail(void) const { return _config_detail; }
     void config_detail(const config_detail_t& config_detail) { _config_detail = config_detail; }
 
+    using Panel_FrameBufferBase::getBuffer;
+    void* getBuffer(size_t index) const override { return (index < 3) ? _frame_buffers[index] : nullptr; }
+    size_t getBufferCount(void) const override
+    {
+      size_t count = 0;
+      while (count < 3 && _frame_buffers[count] != nullptr) { ++count; }
+      return count;
+    }
+
     esp_lcd_panel_handle_t getPanelHandle(void) const { return _panel_handle; }
-    void* getFrameBuffer(size_t index = 0) const { return index < 3 ? _frame_buffers[index] : nullptr; }
+    // Same as getBuffer(index); use getBuffer in new code.
+    void* getFrameBuffer(size_t index = 0) const { return getBuffer(index); }
 
     Bus_DSI* getBusDSI(void) const
     {

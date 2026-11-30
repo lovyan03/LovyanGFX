@@ -1017,19 +1017,27 @@ namespace lgfx
     apply_idf551_dsi_compat(dsi_bus, &dpi_config, bus->config().lane_mbps);
 #endif
 
+    // In ESP-IDF 5.x, esp_lcd_dpi_panel_get_frame_buffer reads one extra va_arg past the last output pointer (not read in 6.x).
     switch (_config_detail.fb_num) {
     case 1:
-      ret = esp_lcd_dpi_panel_get_frame_buffer(_panel_handle, 1, &_frame_buffers[0]);
+      ret = esp_lcd_dpi_panel_get_frame_buffer(_panel_handle, 1, &_frame_buffers[0],
+                                               static_cast<void**>(nullptr));
       break;
     case 2:
-      ret = esp_lcd_dpi_panel_get_frame_buffer(_panel_handle, 2, &_frame_buffers[0], &_frame_buffers[1]);
+      ret = esp_lcd_dpi_panel_get_frame_buffer(_panel_handle, 2, &_frame_buffers[0], &_frame_buffers[1],
+                                               static_cast<void**>(nullptr));
       break;
     default:
       ret = esp_lcd_dpi_panel_get_frame_buffer(_panel_handle, 3, &_frame_buffers[0], &_frame_buffers[1],
-                                               &_frame_buffers[2]);
+                                               &_frame_buffers[2], static_cast<void**>(nullptr));
       break;
     }
-    if (ret != ESP_OK || !_frame_buffers[0]) {
+    for (uint8_t i = 0; i < _config_detail.fb_num; ++i) {
+      if (!_frame_buffers[i]) {
+        ret = ESP_FAIL;
+      }
+    }
+    if (ret != ESP_OK) {
       ESP_LOGE(TAG, "get framebuffer failed: %s", esp_err_to_name(ret));
       return false;
     }

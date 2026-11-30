@@ -17,6 +17,8 @@ Contributors:
 /----------------------------------------------------------------------------*/
 #pragma once
 
+#include <stddef.h>
+
 #include "Panel_Device.hpp"
 #include "../misc/range.hpp"
 
@@ -61,6 +63,16 @@ namespace lgfx
 
     void readRect(uint_fast16_t x, uint_fast16_t y, uint_fast16_t w, uint_fast16_t h, void* dst, pixelcopy_t* param) override;
     void copyRect(uint_fast16_t dst_x, uint_fast16_t dst_y, uint_fast16_t w, uint_fast16_t h, uint_fast16_t src_x, uint_fast16_t src_y) override;
+
+    // Raw pointer to the frame buffer that drawing goes into, or nullptr when the
+    // panel does not expose its frame buffer (the default).
+    virtual void* getBuffer(void) const { return getBuffer(0); }
+    // Raw pointer to physical frame buffer `index` (0 .. getBufferCount() - 1), or nullptr
+    // when `index` is out of range or no buffer is available (e.g. before a successful init()).
+    // Valid from a successful init() until releaseBus() or panel destruction.
+    virtual void* getBuffer(size_t index) const { (void)index; return nullptr; }
+    // Number of frame buffers available through getBuffer(index); 0 if the panel does not expose them.
+    virtual size_t getBufferCount(void) const { return 0; }
 
   protected:
     uint8_t** _lines_buffer = nullptr;

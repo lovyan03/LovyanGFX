@@ -25,6 +25,7 @@ Contributors:
 
 #include "../common.hpp"
 
+#include <algorithm>
 #include <esp_lcd_panel_ops.h>
 #include <esp_lcd_panel_io.h>
 #if __has_include(<esp_idf_version.h>)
@@ -93,7 +94,7 @@ namespace lgfx
   #else
     dpi_config.pixel_format = LCD_COLOR_PIXEL_FORMAT_RGB565;
   #endif
-    dpi_config.num_fbs = 1; // drawing goes straight into this buffer; there is no page flip
+    dpi_config.num_fbs = _config_detail.fb_num;
     dpi_config.video_timing.h_size = _cfg.panel_width;
     dpi_config.video_timing.v_size = _cfg.panel_height;
     dpi_config.video_timing.hsync_back_porch  = _config_detail.hsync_back_porch;
@@ -141,9 +142,44 @@ namespace lgfx
     if (reset_delay) {
       vTaskDelay(pdMS_TO_TICKS(reset_delay));
     }
+
+    _config_detail.fb_num = std::max<uint8_t>(1, std::min<uint8_t>(_config_detail.fb_num, 3));
+    for (auto& fb : _frame_buffers) {
+      fb = nullptr;
+    }
+    _config_detail.buffer = nullptr;
+
     if (init_dpi(bus) && init_panel())
     {
-        esp_lcd_dpi_panel_get_frame_buffer(_disp_panel_handle, 1, &(_config_detail.buffer));
+      // In ESP-IDF 5.x, esp_lcd_dpi_panel_get_frame_buffer reads one extra va_arg past the last output pointer (not read in 6.x).
+      esp_err_t ret;
+      switch (_config_detail.fb_num) {
+      case 1:
+        ret = esp_lcd_dpi_panel_get_frame_buffer(_disp_panel_handle, 1, &_frame_buffers[0],
+                                                 static_cast<void**>(nullptr));
+        break;
+      case 2:
+        ret = esp_lcd_dpi_panel_get_frame_buffer(_disp_panel_handle, 2, &_frame_buffers[0], &_frame_buffers[1],
+                                                 static_cast<void**>(nullptr));
+        break;
+      default:
+        ret = esp_lcd_dpi_panel_get_frame_buffer(_disp_panel_handle, 3, &_frame_buffers[0], &_frame_buffers[1],
+                                                 &_frame_buffers[2], static_cast<void**>(nullptr));
+        break;
+      }
+      bool ok = (ret == ESP_OK);
+      for (uint8_t i = 0; i < _config_detail.fb_num; ++i) {
+        if (_frame_buffers[i] == nullptr) {
+          ok = false;
+        }
+      }
+      if (ok) {
+        _config_detail.buffer = _frame_buffers[0];
+      } else {
+        for (auto& fb : _frame_buffers) {
+          fb = nullptr;
+        }
+      }
     }
 
     auto ptr = (uint8_t*)_config_detail.buffer;
@@ -159,7 +195,13 @@ namespace lgfx
     uint8_t** lineArray = (uint8_t**)heap_alloc_dma(la_size);
 
 // printf ("lineArray ptr : %08x \n", (uintptr_t)lineArray);
-    if ( nullptr == lineArray ) { return false; }
+    if ( nullptr == lineArray ) {
+      for (auto& fb : _frame_buffers) {
+        fb = nullptr;
+      }
+      _config_detail.buffer = nullptr;
+      return false;
+    }
     memset(lineArray, 0, la_size);
 
     const size_t line_length = ((_cfg.panel_width * _write_bits >> 3) + 3) & ~3;
