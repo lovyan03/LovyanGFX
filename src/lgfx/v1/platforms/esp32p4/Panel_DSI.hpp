@@ -51,6 +51,8 @@ namespace lgfx
       uint16_t vsync_back_porch = 1;
       uint16_t vsync_pulse_width = 1;
       uint16_t vsync_front_porch = 1;
+
+      uint8_t fb_num = 1;
     };
 
     bool init(bool use_reset) override;
@@ -59,6 +61,19 @@ namespace lgfx
 
     const config_detail_t& config_detail(void) const { return _config_detail; }
     void config_detail(const config_detail_t& config_detail) { _config_detail = config_detail; };
+
+    using Panel_FrameBufferBase::getBuffer;
+    void* getBuffer(size_t index) const override { return (index < 3) ? _frame_buffers[index] : nullptr; }
+    size_t getBufferCount(void) const override
+    {
+      size_t count = 0;
+      while (count < 3 && _frame_buffers[count] != nullptr) { ++count; }
+      return count;
+    }
+
+    // Underlying esp_lcd DPI panel handle, or nullptr before a successful init().
+    // Calling init() again on an initialized panel returns false and keeps the handle and buffers.
+    esp_lcd_panel_handle_t getPanelHandle(void) const { return (_lines_buffer != nullptr) ? _disp_panel_handle : nullptr; }
 
     void setInvert(bool invert) override;
     void setSleep(bool flg_sleep) override;
@@ -99,6 +114,7 @@ namespace lgfx
     config_detail_t _config_detail;
 
     esp_lcd_panel_handle_t _disp_panel_handle = nullptr;
+    void* _frame_buffers[3] = {};
   };
 
 //----------------------------------------------------------------------------
