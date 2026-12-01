@@ -23,6 +23,7 @@ Contributors:
 
 #include <esp_lcd_mipi_dsi.h>
 #include <esp_ldo_regulator.h>
+#include <freertos/semphr.h>
 
 #include "../../panel/Panel_FrameBufferBase.hpp"
 
@@ -34,6 +35,7 @@ namespace lgfx
  {
 //----------------------------------------------------------------------------
   struct Bus_DSI;
+  struct dpi_refresh_ctx_t;
 
   struct Panel_DSI : public Panel_FrameBufferBase
   {
@@ -70,9 +72,12 @@ namespace lgfx
       while (count < 3 && _frame_buffers[count] != nullptr) { ++count; }
       return count;
     }
+    bool setDrawBuffer(size_t index) override { return _set_draw_buffer(index); }
+    bool setVisibleBuffer(size_t index) override;
 
     // Underlying esp_lcd DPI panel handle, or nullptr before a successful init().
     // Calling init() again on an initialized panel returns false and keeps the handle and buffers.
+    // Choose the scanned buffer only with setVisibleBuffer. Driving it through IDF directly desynchronizes that index.
     esp_lcd_panel_handle_t getPanelHandle(void) const { return (_lines_buffer != nullptr) ? _disp_panel_handle : nullptr; }
 
     void setInvert(bool invert) override;
@@ -115,6 +120,15 @@ namespace lgfx
 
     esp_lcd_panel_handle_t _disp_panel_handle = nullptr;
     void* _frame_buffers[3] = {};
+    // Not freed. The DPI ISR writes isr_core and Gives sem after the panel object is gone.
+    // A failed register leaves this allocated and _refresh_bound false, so the switch does not run.
+    // The ISR is the DMA-done path after it starts scanning cur_fb_index, except IDF
+    // without on_frame_buf_complete (5.5.0-5.5.4, 6.0.0-6.0.2) built for P4 rev3+,
+    // where the notice is VSYNC and the previous buffer may still be scanned.
+    dpi_refresh_ctx_t* _refresh_ctx = nullptr;
+    bool _refresh_bound = false;
+    size_t _visible_buffer = 0;
+    uint8_t _visible_waits_left = 0;
   };
 
 //----------------------------------------------------------------------------

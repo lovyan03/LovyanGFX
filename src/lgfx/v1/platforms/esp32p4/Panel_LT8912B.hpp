@@ -36,6 +36,7 @@ namespace lgfx
  {
 //----------------------------------------------------------------------------
   class Bus_DSI;
+  struct dpi_refresh_ctx_t;
 
   namespace detail
   {
@@ -111,7 +112,10 @@ namespace lgfx
       while (count < 3 && _frame_buffers[count] != nullptr) { ++count; }
       return count;
     }
+    bool setDrawBuffer(size_t index) override { return _set_draw_buffer(index); }
+    bool setVisibleBuffer(size_t index) override;
 
+    // Choose the scanned buffer only with setVisibleBuffer. Driving it through IDF directly desynchronizes that index.
     esp_lcd_panel_handle_t getPanelHandle(void) const { return _panel_handle; }
     // Same as getBuffer(index); use getBuffer in new code.
     void* getFrameBuffer(size_t index = 0) const { return getBuffer(index); }
@@ -129,10 +133,6 @@ namespace lgfx
     bool init_panel(Bus_DSI* bus);
     bool setup_framebuffer(void);
     void release_panel(void);
-
-    static bool on_refresh_done(esp_lcd_panel_handle_t panel,
-                                esp_lcd_dpi_panel_event_data_t* edata,
-                                void* user_ctx);
 
     const uint8_t* getInitCommands(uint8_t listno) const override
     {
@@ -256,7 +256,15 @@ namespace lgfx
     bool _i2c_port_owned = false; // this panel opened the lgfx::i2c port below and closes it on release
     int _i2c_port_opened = 0;
     void* _frame_buffers[3] = {};
-    SemaphoreHandle_t _refresh_done_sem = nullptr;
+    // Freed only after DPI delete succeeds. A failed delete leaves the ISR, so this stays.
+    // A failed register leaves this allocated and _refresh_bound false, so the switch does not run.
+    // The ISR is the DMA-done path after it starts scanning cur_fb_index, except IDF
+    // without on_frame_buf_complete (5.5.0-5.5.4, 6.0.0-6.0.2) built for P4 rev3+,
+    // where the notice is VSYNC and the previous buffer may still be scanned.
+    dpi_refresh_ctx_t* _refresh_ctx = nullptr;
+    bool _refresh_bound = false;
+    size_t _visible_buffer = 0;
+    uint8_t _visible_waits_left = 0;
   };
 
 //----------------------------------------------------------------------------
