@@ -112,10 +112,13 @@ namespace lgfx
       while (count < 3 && _frame_buffers[count] != nullptr) { ++count; }
       return count;
     }
-    bool setDrawBuffer(size_t index) override { return _set_draw_buffer(index); }
-    bool setVisibleBuffer(size_t index) override;
+    bool setDrawBufferIndex(size_t index) override { return _set_draw_buffer(index); }
+    bool setVisibleBufferIndex(size_t index) override;
+    size_t getVisibleBufferIndex(void) const override { return (getPanelHandle() != nullptr && getBufferCount() > 0) ? _visible_buffer : static_cast<size_t>(-1); }
 
-    // Choose the scanned buffer only with setVisibleBuffer. Driving it through IDF directly desynchronizes that index.
+    // Choose the scanned buffer only with setVisibleBufferIndex. Driving it through IDF directly desynchronizes that index.
+    // Do not register DPI event callbacks on this handle via esp_lcd_dpi_panel_register_event_callbacks() while using
+    // setVisibleBufferIndex() or waitDisplay(): it overwrites the internal callback and makes synchronous waits time out (~100 ms).
     esp_lcd_panel_handle_t getPanelHandle(void) const { return _panel_handle; }
     // Same as getBuffer(index); use getBuffer in new code.
     void* getFrameBuffer(size_t index = 0) const { return getBuffer(index); }

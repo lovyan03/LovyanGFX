@@ -1103,7 +1103,7 @@ namespace lgfx
     }
   }
 
-  bool Panel_LT8912B::setVisibleBuffer(size_t index)
+  bool Panel_LT8912B::setVisibleBufferIndex(size_t index)
   {
     return dpi_set_visible_buffer(*this, _visible_buffer, index, index == _draw_buffer,
                                   getPanelHandle(), _refresh_ctx, _refresh_bound,
