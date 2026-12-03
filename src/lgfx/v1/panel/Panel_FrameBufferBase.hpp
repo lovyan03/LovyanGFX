@@ -64,7 +64,7 @@ namespace lgfx
     void readRect(uint_fast16_t x, uint_fast16_t y, uint_fast16_t w, uint_fast16_t h, void* dst, pixelcopy_t* param) override;
     void copyRect(uint_fast16_t dst_x, uint_fast16_t dst_y, uint_fast16_t w, uint_fast16_t h, uint_fast16_t src_x, uint_fast16_t src_y) override;
 
-    // Raw pointer to the frame buffer that drawing goes into (setDrawBuffer, default 0),
+    // Raw pointer to the frame buffer that drawing goes into (setDrawBufferIndex, default 0),
     // or nullptr when the panel does not expose its frame buffer.
     virtual void* getBuffer(void) const { return getBuffer(_draw_buffer); }
     // Raw pointer to physical frame buffer `index` (0 .. getBufferCount() - 1), or nullptr
@@ -75,18 +75,36 @@ namespace lgfx
     virtual size_t getBufferCount(void) const { return 0; }
     // Select the buffer later drawing writes into. false, and the target is unchanged, when
     // index is out of range or no buffer is available. Does not change which buffer is shown.
-    virtual bool setDrawBuffer(size_t index) { (void)index; return false; }
-    // Select the buffer the panel scans. false, shown buffer unchanged, when this panel does not
-    // scan one, before a successful init, or when index is out of range. Already shown: true, and
-    // if it is also the draw buffer, write the pending range back. After a timeout the same index
-    // waits out the remaining notices, then writes that range back when it is also the draw buffer.
+    virtual bool setDrawBufferIndex(size_t index) { (void)index; return false; }
+    // Select the buffer the panel scans. Returns false in two cases:
+    //  1) Shown buffer record unchanged: unsupported panel, before a successful init, index out of
+    //     range, switching to another buffer while refresh notice is unbound, or draw_bitmap
+    //     failure (in the last two cases, pending wait count may be cleared and the draw buffer
+    //     may already be written back).
+    //  2) Request accepted and recorded (with any pending range written back before waiting when
+    //     index is also the draw buffer), but waiting for the refresh notice timed out (~100 ms):
+    //     call again with the same index (with no intervening call for another valid index, even
+    //     a failed one) to wait out the remaining notices, then write back any newly pending range
+    //     if it is also the draw buffer. When initialized and notice-bound, with no intervening
+    //     call for another valid index between setVisibleBufferIndex() and getVisibleBufferIndex(),
+    //     a valid getVisibleBufferIndex() (!= static_cast<size_t>(-1)) equal to index distinguishes
+    //     this case from (1). If waiting is abandoned, synchronization is lost and it is unknown
+    //     when the previous buffer is no longer scanned.
+    // Already shown with no wait pending: true (even if refresh notice is unbound), and if it is
+    // also the draw buffer, write the pending range back.
     // Not safe from an ISR. A raw write to the draw buffer (getBuffer()) must be passed to
     // display(x, y, w, h) before showing that buffer. A raw write to another buffer must make
     // that buffer the draw buffer first, then call display.
-    // esp_lcd_dpi_panel_register_event_callbacks replaces the callback this wait uses.
+    // Do not call esp_lcd_dpi_panel_register_event_callbacks() on a panel while using
+    // setVisibleBufferIndex(): it replaces the callback this wait uses and causes waits to time out.
     // IDF without on_frame_buf_complete (5.5.0-5.5.4, 6.0.0-6.0.2), built for ESP32-P4 rev3+,
     // delivers the notice from VSYNC, so the previous buffer may still be scanned.
-    virtual bool setVisibleBuffer(size_t index) { (void)index; return false; }
+    virtual bool setVisibleBufferIndex(size_t index) { (void)index; return false; }
+    // Recorded index of the buffer selected for scanning, or static_cast<size_t>(-1) when
+    // unsupported or no buffer is available (e.g. before a successful init).
+    // Reflects the last index recorded by setVisibleBufferIndex() (0 after init, including single-buffer
+    // panels), not a hardware readback of the buffer currently being scanned.
+    virtual size_t getVisibleBufferIndex(void) const { return static_cast<size_t>(-1); }
 
   protected:
     uint8_t** _lines_buffer = nullptr;

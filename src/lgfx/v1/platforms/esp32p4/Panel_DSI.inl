@@ -363,7 +363,7 @@ namespace lgfx
     return true;
   }
 
-  bool Panel_DSI::setVisibleBuffer(size_t index)
+  bool Panel_DSI::setVisibleBufferIndex(size_t index)
   {
     return dpi_set_visible_buffer(*this, _visible_buffer, index, index == _draw_buffer,
                                   getPanelHandle(), _refresh_ctx, _refresh_bound,
