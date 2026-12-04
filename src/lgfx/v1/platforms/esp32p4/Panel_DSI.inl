@@ -102,6 +102,31 @@ namespace lgfx
     }
   }
 
+  // Delete a DPI panel. The delete result alone decides; on failure the panel and its interrupt remain.
+  // IDF 6.x refuses the delete while DMA2D is enabled, so disable it first. Its result is not checked:
+  // it fails when DMA2D was never enabled, and the delete then goes on.
+  // A copy still pending from the public handle is the caller's to finish first: IDF 6.1 then fails
+  // both calls and the panel stays, but IDF 6.0 frees the copy and deletes the panel anyway.
+  static bool dpi_delete_panel(esp_lcd_panel_handle_t handle)
+  {
+  #if defined (ESP_IDF_VERSION_VAL) && (ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0))
+    (void)esp_lcd_dpi_panel_disable_dma2d(handle);
+  #endif
+    return esp_lcd_panel_del(handle) == ESP_OK;
+  }
+
+  // Only after the DPI panel is deleted: its ISR uses the block until then.
+  static void dpi_free_refresh(dpi_refresh_ctx_t*& ctx)
+  {
+    if (ctx) {
+      if (ctx->sem) {
+        vSemaphoreDelete(ctx->sem);
+      }
+      heap_caps_free(ctx);
+      ctx = nullptr;
+    }
+  }
+
   // One wait only when this task is pinned to the core the ISR last ran on.
   // Unpinned, not yet recorded, or another core: the first notice can still be the previous scan.
   static int dpi_notice_count(const dpi_refresh_ctx_t* ctx)
@@ -268,9 +293,65 @@ namespace lgfx
     return color_depth_t::rgb565_nonswapped;
   }
 
+  Panel_DSI::~Panel_DSI(void)
+  {
+    release_panel();
+  }
+
+  void Panel_DSI::releaseBus(void)
+  {
+    if (_disp_panel_handle != nullptr) {
+      _dpi_bus_released = true;
+    }
+    Panel_FrameBufferBase::releaseBus();
+  }
+
+  // Keeps the DPI panel and what its interrupt uses when it cannot be stopped safely or deleted.
+  // Uses the bus and the light, so both must outlive the panel: declare the panel after them.
+  void Panel_DSI::release_panel(void)
+  {
+    // Aliases into the DPI panel's memory. Not usable after this, deleted or not.
+    for (auto& fb : _frame_buffers) {
+      fb = nullptr;
+    }
+    _config_detail.buffer = nullptr;
+    if (_disp_panel_handle != nullptr) {
+      bool lcd_off = false;
+      if (!_dpi_bus_released) {
+        // Turn the LCD off before its video stream stops. Removing the DPI clock from a panel that is
+        // still displaying leaves the liquid crystal undriven (seen as a fading, burn-in-like image).
+        if (_light) {
+          _light->setBrightness(0);
+        }
+        lcd_off = write_params(CMD_DISPOFF);
+        vTaskDelay(pdMS_TO_TICKS(20));
+        lcd_off = write_params(CMD_SLPIN) && lcd_off;
+        vTaskDelay(pdMS_TO_TICKS(120)); // ILI9881C: 120 ms to enter Sleep In after SLPIN
+      }
+      // If a command could not be sent, keep the video stream running rather than stop it.
+      // A sent command is not read back: this assumes the panel accepts standard DCS commands here.
+      if (!lcd_off || !dpi_delete_panel(_disp_panel_handle)) {
+        // The line table is ours only, not used by the interrupt.
+        if (_lines_buffer != nullptr) {
+          heap_free(_lines_buffer);
+          _lines_buffer = nullptr;
+        }
+        return;
+      }
+      _disp_panel_handle = nullptr;
+    }
+    dpi_free_refresh(_refresh_ctx);
+    _refresh_bound = false;
+    if (_lines_buffer != nullptr) {
+      heap_free(_lines_buffer);
+      _lines_buffer = nullptr;
+    }
+  }
+
   bool Panel_DSI::init(bool use_reset)
   {
-    if (_lines_buffer != nullptr) return false;
+    // A DPI panel left by a failed delete still holds its interrupt. Do not create another.
+    if (_lines_buffer != nullptr || _disp_panel_handle != nullptr) return false;
 
     if (!Panel_FrameBufferBase::init(use_reset))
     {
@@ -329,7 +410,10 @@ namespace lgfx
 
     auto ptr = (uint8_t*)_config_detail.buffer;
 // printf ("ptr : %08x \n", (uintptr_t)ptr);
-    if (ptr == nullptr) { return false; }
+    if (ptr == nullptr) {
+      release_panel();
+      return false;
+    }
 
 
 //--------------------------------------------------------------------------------
@@ -341,10 +425,7 @@ namespace lgfx
 
 // printf ("lineArray ptr : %08x \n", (uintptr_t)lineArray);
     if ( nullptr == lineArray ) {
-      for (auto& fb : _frame_buffers) {
-        fb = nullptr;
-      }
-      _config_detail.buffer = nullptr;
+      release_panel();
       return false;
     }
     memset(lineArray, 0, la_size);

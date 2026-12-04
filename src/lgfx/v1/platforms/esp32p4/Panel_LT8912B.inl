@@ -875,6 +875,14 @@ namespace lgfx
     release_panel();
   }
 
+  void Panel_LT8912B::releaseBus(void)
+  {
+    if (_panel_handle) {
+      _dpi_bus_released = true;
+    }
+    Panel_FrameBufferBase::releaseBus();
+  }
+
   color_depth_t Panel_LT8912B::setColorDepth(color_depth_t depth)
   {
     (void)depth;
@@ -1066,7 +1074,8 @@ namespace lgfx
 
   bool Panel_LT8912B::init(bool use_reset)
   {
-    if (_lines_buffer) {
+    // A DPI panel left by a failed delete still holds its interrupt. Do not create another.
+    if (_lines_buffer || _panel_handle) {
       return false;
     }
 
@@ -1124,27 +1133,32 @@ namespace lgfx
     }
   }
 
+  // Leaves everything in place when the DPI panel cannot be deleted: its interrupt may still run,
+  // and the panel callbacks still use the I/O handles.
   void Panel_LT8912B::release_panel(void)
   {
+    // Aliases into the DPI panel's memory. Not usable after this, deleted or not.
+    for (auto& fb : _frame_buffers) {
+      fb = nullptr;
+    }
+    if (_panel_handle) {
+      // Success frees the DMA channel and the interrupt (IDF dpi_panel_del).
+      if (_dpi_bus_released || !dpi_delete_panel(_panel_handle)) {
+        // The line table is ours only, not used by the interrupt.
+        if (_lines_buffer) {
+          heap_free(_lines_buffer);
+          _lines_buffer = nullptr;
+        }
+        return;
+      }
+      _panel_handle = nullptr;
+    }
+    dpi_free_refresh(_refresh_ctx);
+    _refresh_bound = false;
     if (_lines_buffer) {
       heap_free(_lines_buffer);
       _lines_buffer = nullptr;
     }
-    if (_panel_handle) {
-      // Success frees the DMA channel and the interrupt (IDF dpi_panel_del).
-      if (esp_lcd_panel_del(_panel_handle) == ESP_OK) {
-        if (_refresh_ctx) {
-          if (_refresh_ctx->sem) {
-            vSemaphoreDelete(_refresh_ctx->sem);
-          }
-          heap_caps_free(_refresh_ctx);
-          _refresh_ctx = nullptr;
-        }
-      }
-      _panel_handle = nullptr;
-    }
-    // A failed delete (IDF 6.1 with DMA2D) leaves the ISR running, so keep the ctx.
-    _refresh_bound = false;
     if (_io_avi) {
       esp_lcd_panel_io_del(_io_avi);
       _io_avi = nullptr;
@@ -1161,9 +1175,6 @@ namespace lgfx
     if (_i2c_port_owned) {
       lgfx::i2c::release(_i2c_port_opened); // only the port this panel opened
       _i2c_port_owned = false;
-    }
-    for (auto& fb : _frame_buffers) {
-      fb = nullptr;
     }
   }
 

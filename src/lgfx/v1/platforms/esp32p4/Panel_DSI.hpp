@@ -57,7 +57,17 @@ namespace lgfx
       uint8_t fb_num = 1;
     };
 
+    Panel_DSI(void) = default;
+    // Deletes the DPI panel and frees its buffers. Keeps them if the delete fails or releaseBus() ran first.
+    ~Panel_DSI(void) override;
+    Panel_DSI(const Panel_DSI&) = delete;
+    Panel_DSI& operator=(const Panel_DSI&) = delete;
+
     bool init(bool use_reset) override;
+
+    // Releases the bus only. The DPI panel stays and is not deleted later,
+    // because deleting it reads the DSI bus that is gone by then.
+    void releaseBus(void) override;
 
     color_depth_t setColorDepth(color_depth_t depth) override;
 
@@ -81,6 +91,9 @@ namespace lgfx
     // Choose the scanned buffer only with setVisibleBufferIndex. Driving it through IDF directly desynchronizes that index.
     // Do not register DPI event callbacks on this handle via esp_lcd_dpi_panel_register_event_callbacks() while using
     // setVisibleBufferIndex(): it overwrites the internal callback and makes synchronous waits time out (~100 ms).
+    // The handle is owned by this panel: do not delete it. The destructor deletes it and frees the frame buffers.
+    // Copies started on this handle from your own buffer (esp_lcd_panel_draw_bitmap with DMA2D) must finish
+    // before the panel is destroyed.
     esp_lcd_panel_handle_t getPanelHandle(void) const { return (_lines_buffer != nullptr) ? _disp_panel_handle : nullptr; }
 
     void setInvert(bool invert) override;
@@ -118,18 +131,21 @@ namespace lgfx
 
     bool init_dpi(Bus_DSI* bus);
     bool init_panel(void);
+    void release_panel(void);
 
     config_detail_t _config_detail;
 
     esp_lcd_panel_handle_t _disp_panel_handle = nullptr;
     void* _frame_buffers[3] = {};
-    // Not freed. The DPI ISR writes isr_core and Gives sem after the panel object is gone.
+    // Freed only after the DPI panel is deleted. Until then the DPI ISR writes isr_core and Gives sem.
     // A failed register leaves this allocated and _refresh_bound false, so the switch does not run.
     // The ISR is the DMA-done path after it starts scanning cur_fb_index, except IDF
     // without on_frame_buf_complete (5.5.0-5.5.4, 6.0.0-6.0.2) built for P4 rev3+,
     // where the notice is VSYNC and the previous buffer may still be scanned.
     dpi_refresh_ctx_t* _refresh_ctx = nullptr;
     bool _refresh_bound = false;
+    // Set by releaseBus() while the DPI panel exists. Never cleared: that panel is never deleted.
+    bool _dpi_bus_released = false;
     size_t _visible_buffer = 0;
     uint8_t _visible_waits_left = 0;
   };
