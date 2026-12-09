@@ -24,8 +24,8 @@ Contributors:
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
-// Included here rather than left to luck: DataWrapperT<FILE> below exists only if a FILE marker
-// is defined, and with newlib <string.h> happened to bring one in. picolibc's does not.
+// DataWrapperT<FILE> below exists only if a FILE marker is defined, and the marker comes
+// from <stdio.h>. Include it here instead of relying on another header to pull it in.
 #if __has_include(<stdio.h>)
  #include <stdio.h>
 #endif
