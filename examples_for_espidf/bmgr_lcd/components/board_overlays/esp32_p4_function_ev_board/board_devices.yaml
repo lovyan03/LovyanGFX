@@ -1,0 +1,3 @@
+devices:
+  - name: camera
+    gen_skip: true

@@ -1,0 +1,6 @@
+/build/
+/managed_components/
+/dependencies.lock
+/sdkconfig*
+/components/gen_bmgr_codes/
+!/components/board_overlays/*/sdkconfig.defaults.board

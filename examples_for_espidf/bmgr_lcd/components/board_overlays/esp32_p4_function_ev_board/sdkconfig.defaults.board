@@ -1,0 +1,2 @@
+# Keep the bootloader within the default partition table offset on ESP32-P4.
+CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y
