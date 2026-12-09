@@ -72,6 +72,7 @@ This library has the following advantages.
 ---------------
   - プラットフォーム Platform
     - ESP-IDF
+      - [ESP Board Manager LCD example](examples_for_espidf/bmgr_lcd/README.md)
     - Arduino ESP32
     - Arduino ATSAMD51 (Seeed)
     - Arduino RP2040

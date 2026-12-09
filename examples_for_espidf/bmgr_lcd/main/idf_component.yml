@@ -1,0 +1,4 @@
+dependencies:
+  idf: ">=5.4"
+  espressif/esp_board_manager: ">=0.7.6"
+  espressif/esp_boards: ">=0.7.3"
