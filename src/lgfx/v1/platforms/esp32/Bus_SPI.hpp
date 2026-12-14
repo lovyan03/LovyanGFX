@@ -136,9 +136,12 @@ namespace lgfx
       bool use_lock = true;
       uint8_t dma_channel = LGFX_ESP32_SPI_DMA_CH;
 #if !defined (CONFIG_IDF_TARGET) || defined (CONFIG_IDF_TARGET_ESP32)
+     // ESP-IDF 6 keeps VSPI_HOST only in a chip-specific hal/spi_types.h that
+     // can be shadowed by the generic include path; SPI3_HOST is an enum value
+     // (not a macro), so check the IDF version instead of defined(SPI3_HOST).
      #if defined (VSPI_HOST)
        spi_host_device_t spi_host = VSPI_HOST;
-     #elif defined (SPI3_HOST)
+     #elif defined (ESP_IDF_VERSION_MAJOR) && (ESP_IDF_VERSION_MAJOR >= 5)
        spi_host_device_t spi_host = SPI3_HOST;
      #else
        spi_host_device_t spi_host = SPI2_HOST;

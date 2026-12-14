@@ -129,6 +129,9 @@ Contributors:
  #define LGFX_LP_I2C_NUM 0
 #endif
 
+#if __has_include(<esp_idf_version.h>)
+ #include <esp_idf_version.h>
+#endif
 #include <initializer_list>
 
 // Some ESP-IDF gpio_ll.h versions (e.g. ESP32-C5 in IDF 5.5) leave struct members out of an initializer,
@@ -967,9 +970,12 @@ namespace lgfx
 #endif
 
 #if !defined (CONFIG_IDF_TARGET) || defined (CONFIG_IDF_TARGET_ESP32)
+ // ESP-IDF 6 keeps VSPI_HOST only in a chip-specific hal/spi_types.h that
+ // can be shadowed by the generic include path; SPI3_HOST is an enum value
+ // (not a macro), so check the IDF version instead of defined(SPI3_HOST).
  #if defined (VSPI_HOST)
    static constexpr int default_spi_host = VSPI_HOST;
- #elif defined (SPI3_HOST)
+ #elif defined (ESP_IDF_VERSION_MAJOR) && (ESP_IDF_VERSION_MAJOR >= 5)
    static constexpr int default_spi_host = SPI3_HOST;
  #else
    static constexpr int default_spi_host = SPI2_HOST;
