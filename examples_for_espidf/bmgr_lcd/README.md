@@ -17,7 +17,7 @@ before reusing the sprite buffer.
 
 ## Build and run
 
-Activate ESP-IDF 5.4 or later, then install the Board Manager helper from the
+Activate ESP-IDF 5.5.3 or later, then install the Board Manager helper from the
 LovyanGFX checkout.
 
 ```sh
