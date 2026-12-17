@@ -27,7 +27,7 @@ public:
             auto cfg = _bus_instance.config();
 
             cfg.spi_host    = SPI3_HOST;
-            cfg.spi_mode    = 1;
+            cfg.spi_mode    = 0;
             cfg.freq_write  = 32000000UL; // NV3041A Maximum supported speed is 32MHz
             cfg.freq_read   = 16000000;
             cfg.spi_3wire   = true;

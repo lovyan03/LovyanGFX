@@ -46,6 +46,7 @@ namespace lgfx
             static constexpr uint8_t CMD_CASET        = 0x2A;
             static constexpr uint8_t CMD_RASET        = 0x2B;
             static constexpr uint8_t CMD_RAMWR        = 0x2C;
+            static constexpr uint8_t CMD_RAMWRC       = 0x3C;
             static constexpr uint8_t CMD_MADCTL       = 0x36;
             static constexpr uint8_t CMD_COLMOD       = 0x3A;
             static constexpr uint8_t CMD_GATEON       = 0x51;
@@ -190,6 +191,7 @@ namespace lgfx
 
         protected:
             bool _in_transaction = false;
+            bool _ramwr_continue = false;
 
             void update_madctl(void) override;
             void write_cmd(uint8_t cmd);
