@@ -274,6 +274,13 @@ namespace lgfx
     static constexpr uint32_t dma_ext_align = 64;
     // Whether external RAM may be a DMA source (decided in init; if false, external RAM goes through the CPU).
     bool _psram_dma_ok = true;
+    // Whether external RAM may go to the DMA at the current write clock (updated in beginTransaction).
+    // On ESP32-S3 with 80 MHz quad PSRAM, the SPI DMA underflowed at an 80 MHz single-line write clock
+    // and not at 40 MHz, so with quad PSRAM external RAM goes through the CPU above that rate.
+    bool _psram_dma_rate_ok = true;
+    bool use_psram_dma(void) const { return _psram_dma_ok && _psram_dma_rate_ok; }
+    // Sends by the CPU in register-sized pieces, without the flip buffer that a getDMABuffer() buffer may share.
+    void write_bytes_by_register(const uint8_t* data, uint32_t length);
     // Reset the GDMA channel before each transfer so leftover data from an earlier abort (underflow etc.) is not carried over.
     // Leftovers corrupt the next transfer whatever its source, so this is done on every GDMA chip and every transfer,
     // not only on chips that support external RAM.
