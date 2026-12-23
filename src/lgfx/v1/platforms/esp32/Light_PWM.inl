@@ -31,6 +31,14 @@ Contributors:
  #if __has_include(<esp_arduino_version.h>)
   #include <esp_arduino_version.h>
  #endif
+ #if defined ( ESP_ARDUINO_VERSION )
+  #if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
+   #if __has_include(<esp32-hal-periman.h>)
+    #include <esp32-hal-periman.h>
+    #define LGFX_LEDC_HAS_PERIMAN 1
+   #endif
+  #endif
+ #endif
 #else
  #include <driver/ledc.h>
 #endif
@@ -39,12 +47,34 @@ Contributors:
 
  #if defined ESP_ARDUINO_VERSION // use ledc* functions shipped with arduino-esp32 core
   #if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
-   #define LGFX_LEDCINIT(pin_bl, freq, bits, pwm_channel) ledcAttach(pin_bl, freq, bits)
+   static inline bool lgfx_ledc_init(uint8_t pin_bl, uint32_t freq, uint8_t bits, bool invert)
+   {
+    // Arduino 3.x+ rejects ledcAttach() on a pin already registered as LEDC in
+    // periman, while lgfx::pinMode() disconnects the GPIO matrix without
+    // updating periman. Clear the channel duty to the off level before
+    // detaching so the subsequent ledcAttach() (which reloads ledc_get_duty())
+    // does not briefly output the previous brightness before setBrightness().
+    const uint32_t off_duty = invert ? (1u << bits) : 0u;
+   #if defined ( LGFX_LEDC_HAS_PERIMAN )
+    // Check periman first so the initial init() does not emit a spurious error
+    // log from ledcDetach().
+    if (perimanGetPinBusType(pin_bl) == ESP32_BUS_TYPE_LEDC)
+    {
+      ledcWrite(pin_bl, off_duty);
+      ledcDetach(pin_bl);
+    }
+   #else
+    ledcWrite(pin_bl, off_duty);
+    ledcDetach(pin_bl);
+   #endif
+    return ledcAttach(pin_bl, freq, bits);
+   }
+   #define LGFX_LEDCINIT(pin_bl, freq, bits, pwm_channel, invert) lgfx_ledc_init(pin_bl, freq, bits, invert)
    #define LGFX_LEDCWRITE(pin_bl, pwm_channel, duty) ledcWrite(pin_bl, duty)
   #endif
  #endif
  #if !defined LGFX_LEDCINIT // pre-3.x cores, including 1.x where ESP_ARDUINO_VERSION is absent
-  #define LGFX_LEDCINIT(pin_bl, freq, bits, pwm_channel) ( ledcSetup(pwm_channel, freq, bits) > 0 && (ledcAttachPin(pin_bl, pwm_channel), true) )
+  #define LGFX_LEDCINIT(pin_bl, freq, bits, pwm_channel, invert) ( ledcSetup(pwm_channel, freq, bits) > 0 && (ledcAttachPin(pin_bl, pwm_channel), true) )
   #define LGFX_LEDCWRITE(pin_bl, pwm_channel, duty) ledcWrite(pwm_channel, duty)
  #endif
 
@@ -84,7 +114,7 @@ namespace lgfx
 
 #if defined ( ARDUINO )
 
-    bool result = LGFX_LEDCINIT(_cfg.pin_bl, _cfg.freq, PWM_BITS, _cfg.pwm_channel);
+    bool result = LGFX_LEDCINIT(_cfg.pin_bl, _cfg.freq, PWM_BITS, _cfg.pwm_channel, _cfg.invert);
 
 #else // esp-idf
 

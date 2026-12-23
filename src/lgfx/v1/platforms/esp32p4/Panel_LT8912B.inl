@@ -355,10 +355,14 @@ static esp_err_t panel_lt8912b_del(esp_lcd_panel_t *panel)
     if (lt8912b->reset_gpio_num >= 0) {
         gpio_reset_pin(static_cast<gpio_num_t>(lt8912b->reset_gpio_num));
     }
-    lt8912b->del(panel);
+    // Keep this context when DPI delete fails. It still holds the original del.
+    esp_err_t ret = lt8912b->del(panel);
+    if (ret != ESP_OK) {
+        return ret;
+    }
     std::free(lt8912b);
     g_lt8912b_context = nullptr;
-    return ESP_OK;
+    return ret;
 }
 
 static esp_err_t panel_lt8912b_reset(esp_lcd_panel_t *panel)
@@ -770,19 +774,6 @@ namespace lgfx
  {
 //----------------------------------------------------------------------------
 
-  // esp_lcd renamed the DSI callback on_refresh_done to on_frame_buf_complete and
-  // deprecated the old name. The rename was backported (5.5.5, 6.0.3, 6.1), so
-  // it is detected by member presence rather than by ESP-IDF version.
-  template <typename T, typename = void>
-  struct has_on_frame_buf_complete : std::false_type {};
-  template <typename T>
-  struct has_on_frame_buf_complete<T, decltype(void(&T::on_frame_buf_complete))> : std::true_type {};
-
-  template <typename T, typename Fn>
-  static void assign_refresh_done_callback(T& callbacks, Fn fn, std::true_type) { callbacks.on_frame_buf_complete = fn; }
-  template <typename T, typename Fn>
-  static void assign_refresh_done_callback(T& callbacks, Fn fn, std::false_type) { callbacks.on_refresh_done = fn; }
-
   static constexpr const char* TAG = "Panel_LT8912B";
 
   // esp_lcd panel IO over lgfx::i2c, so the bridge shares the port with whatever
@@ -882,6 +873,14 @@ namespace lgfx
   Panel_LT8912B::~Panel_LT8912B(void)
   {
     release_panel();
+  }
+
+  void Panel_LT8912B::releaseBus(void)
+  {
+    if (_panel_handle) {
+      _dpi_bus_released = true;
+    }
+    Panel_FrameBufferBase::releaseBus();
   }
 
   color_depth_t Panel_LT8912B::setColorDepth(color_depth_t depth)
@@ -1017,32 +1016,32 @@ namespace lgfx
     apply_idf551_dsi_compat(dsi_bus, &dpi_config, bus->config().lane_mbps);
 #endif
 
+    // In ESP-IDF 5.x, esp_lcd_dpi_panel_get_frame_buffer reads one extra va_arg past the last output pointer (not read in 6.x).
     switch (_config_detail.fb_num) {
     case 1:
-      ret = esp_lcd_dpi_panel_get_frame_buffer(_panel_handle, 1, &_frame_buffers[0]);
+      ret = esp_lcd_dpi_panel_get_frame_buffer(_panel_handle, 1, &_frame_buffers[0],
+                                               static_cast<void**>(nullptr));
       break;
     case 2:
-      ret = esp_lcd_dpi_panel_get_frame_buffer(_panel_handle, 2, &_frame_buffers[0], &_frame_buffers[1]);
+      ret = esp_lcd_dpi_panel_get_frame_buffer(_panel_handle, 2, &_frame_buffers[0], &_frame_buffers[1],
+                                               static_cast<void**>(nullptr));
       break;
     default:
       ret = esp_lcd_dpi_panel_get_frame_buffer(_panel_handle, 3, &_frame_buffers[0], &_frame_buffers[1],
-                                               &_frame_buffers[2]);
+                                               &_frame_buffers[2], static_cast<void**>(nullptr));
       break;
     }
-    if (ret != ESP_OK || !_frame_buffers[0]) {
+    for (uint8_t i = 0; i < _config_detail.fb_num; ++i) {
+      if (!_frame_buffers[i]) {
+        ret = ESP_FAIL;
+      }
+    }
+    if (ret != ESP_OK) {
       ESP_LOGE(TAG, "get framebuffer failed: %s", esp_err_to_name(ret));
       return false;
     }
 
-    if (!_refresh_done_sem) {
-      _refresh_done_sem = xSemaphoreCreateBinary();
-    }
-    if (_refresh_done_sem) {
-      esp_lcd_dpi_panel_event_callbacks_t callbacks = {};
-      assign_refresh_done_callback(callbacks, on_refresh_done, has_on_frame_buf_complete<esp_lcd_dpi_panel_event_callbacks_t>{});
-
-      (void)esp_lcd_dpi_panel_register_event_callbacks(_panel_handle, &callbacks, this);
-    }
+    dpi_bind_refresh(_panel_handle, _refresh_ctx, _refresh_bound);
 
     return true;
   }
@@ -1062,19 +1061,21 @@ namespace lgfx
     }
     std::fill_n(line_array, height, nullptr);
 
-    const size_t line_length = ((_cfg.panel_width * _write_bits >> 3) + 3) & ~3;
-    for (int y = 0; y < height; ++y) {
-      line_array[y] = fb;
-      fb += line_length;
-    }
     _lines_buffer = line_array;
+    _draw_buffer = 0;
+    _visible_buffer = 0;
+    _visible_waits_left = 0;
+    _fb_lines = static_cast<uint16_t>(height);
+    _fb_stride = ((_cfg.panel_width * _write_bits >> 3) + 3) & ~3;
+    _assign_lines_buffer(fb);
     return true;
   }
 
 
   bool Panel_LT8912B::init(bool use_reset)
   {
-    if (_lines_buffer) {
+    // A DPI panel left by a failed delete still holds its interrupt. Do not create another.
+    if (_lines_buffer || _panel_handle) {
       return false;
     }
 
@@ -1104,15 +1105,24 @@ namespace lgfx
   void Panel_LT8912B::display(uint_fast16_t x, uint_fast16_t y, uint_fast16_t w, uint_fast16_t h)
   {
     Panel_FrameBufferBase::display(x, y, w, h);
-    if (_config_detail.use_draw_bitmap && _panel_handle && _frame_buffers[0]) {
-      (void)esp_lcd_panel_draw_bitmap(_panel_handle, 0, 0, _cfg.panel_width, _cfg.panel_height, _frame_buffers[0]);
+    // Submit the scanned buffer, not the one drawing may be filling.
+    void* shown = getBuffer(_visible_buffer);
+    if (_config_detail.use_draw_bitmap && _panel_handle && shown) {
+      (void)esp_lcd_panel_draw_bitmap(_panel_handle, 0, 0, _cfg.panel_width, _cfg.panel_height, shown);
     }
+  }
+
+  bool Panel_LT8912B::setVisibleBufferIndex(size_t index)
+  {
+    return dpi_set_visible_buffer(*this, _visible_buffer, index, index == _draw_buffer,
+                                  getPanelHandle(), _refresh_ctx, _refresh_bound,
+                                  _visible_waits_left);
   }
 
   void Panel_LT8912B::waitDisplay(void)
   {
-    if (_refresh_done_sem) {
-      (void)xSemaphoreTake(_refresh_done_sem, pdMS_TO_TICKS(100));
+    if (_refresh_bound && _refresh_ctx && _refresh_ctx->sem) {
+      (void)xSemaphoreTake(_refresh_ctx->sem, pdMS_TO_TICKS(100));
     }
   }
 
@@ -1123,36 +1133,31 @@ namespace lgfx
     }
   }
 
-  bool IRAM_ATTR Panel_LT8912B::on_refresh_done(esp_lcd_panel_handle_t panel,
-                                                esp_lcd_dpi_panel_event_data_t* edata,
-                                                void* user_ctx)
-  {
-    (void)panel;
-    (void)edata;
-
-    auto self = static_cast<Panel_LT8912B*>(user_ctx);
-    if (!self || !self->_refresh_done_sem) {
-      return false;
-    }
-
-    BaseType_t high_task_woken = pdFALSE;
-    xSemaphoreGiveFromISR(self->_refresh_done_sem, &high_task_woken);
-    return high_task_woken == pdTRUE;
-  }
-
+  // Leaves everything in place when the DPI panel cannot be deleted: its interrupt may still run,
+  // and the panel callbacks still use the I/O handles.
   void Panel_LT8912B::release_panel(void)
   {
-    if (_refresh_done_sem) {
-      vSemaphoreDelete(_refresh_done_sem);
-      _refresh_done_sem = nullptr;
+    // Aliases into the DPI panel's memory. Not usable after this, deleted or not.
+    for (auto& fb : _frame_buffers) {
+      fb = nullptr;
     }
+    if (_panel_handle) {
+      // Success frees the DMA channel and the interrupt (IDF dpi_panel_del).
+      if (_dpi_bus_released || !dpi_delete_panel(_panel_handle)) {
+        // The line table is ours only, not used by the interrupt.
+        if (_lines_buffer) {
+          heap_free(_lines_buffer);
+          _lines_buffer = nullptr;
+        }
+        return;
+      }
+      _panel_handle = nullptr;
+    }
+    dpi_free_refresh(_refresh_ctx);
+    _refresh_bound = false;
     if (_lines_buffer) {
       heap_free(_lines_buffer);
       _lines_buffer = nullptr;
-    }
-    if (_panel_handle) {
-      esp_lcd_panel_del(_panel_handle);
-      _panel_handle = nullptr;
     }
     if (_io_avi) {
       esp_lcd_panel_io_del(_io_avi);
@@ -1170,9 +1175,6 @@ namespace lgfx
     if (_i2c_port_owned) {
       lgfx::i2c::release(_i2c_port_opened); // only the port this panel opened
       _i2c_port_owned = false;
-    }
-    for (auto& fb : _frame_buffers) {
-      fb = nullptr;
     }
   }
 

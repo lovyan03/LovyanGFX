@@ -129,9 +129,10 @@ namespace lgfx
         {
             // ESP_LOGD("NV3041A","setInvert %d", invert);
 
+            _invert = invert;
             cs_control(false);
 
-            if (invert) {
+            if (invert ^ _cfg.invert) {
                 /* Inversion On */
                 write_cmd(CMD_INVON);
             }
@@ -235,18 +236,19 @@ namespace lgfx
             cs_control(false);
             _bus->writeCommand(0x32, 8);
             _bus->writeCommand(0x00, 8);
-            _bus->writeCommand(0x2C, 8);
+            // RAMWR rewinds to the start of the window, so only the first write after
+            // setWindow() uses it; the following ones continue where the last one ended.
+            uint8_t cmd = CMD_RAMWR;
+            if (_ramwr_continue) { cmd = CMD_RAMWRC; }
+            _bus->writeCommand(cmd, 8);
             _bus->writeCommand(0x00, 8);
             _bus->wait();
+            _ramwr_continue = true;
         }
 
         void Panel_NV3041A::end_qspi()
         {
-            /* Stop QSPI */
-            _bus->writeCommand(0x32, 8);
-            _bus->writeCommand(0x00, 8);
-            _bus->writeCommand(0x00, 8);
-            _bus->writeCommand(0x00, 8);
+            /* Stop QSPI: anything sent before CS goes high is taken as pixel data */
             _bus->wait();
             cs_control(true);
         }
@@ -325,6 +327,7 @@ namespace lgfx
             write_cmd(CMD_RAMWR);
             _bus->wait();
             cs_control(true);
+            _ramwr_continue = false;
         }
 
 

@@ -36,6 +36,7 @@ namespace lgfx
  {
 //----------------------------------------------------------------------------
   class Bus_DSI;
+  struct dpi_refresh_ctx_t;
 
   namespace detail
   {
@@ -69,7 +70,8 @@ namespace lgfx
       // The bridge is reached through lgfx::i2c on this hardware port (software
       // I2C ports, negative numbers, are not supported here). When the port is
       // already open (e.g. the board's internal bus) it is used as it is and left
-      // open; otherwise the panel opens it with these pins and closes it on release.
+      // open; otherwise the panel opens it with these pins and closes it on release
+      // (kept open, with the DPI panel, when that panel cannot be deleted).
       // lgfx::i2c has no reference count: whoever opened the port has to outlive
       // the other users. An application that drives the bus through the ESP-IDF
       // driver at the same time should hand its handle over in i2c_master_bus
@@ -89,9 +91,15 @@ namespace lgfx
     };
 
     Panel_LT8912B(void) { _cfg.bus_shared = false; }
+    // Deletes the DPI panel and frees its buffers. Keeps them if the delete fails or releaseBus() ran first.
     ~Panel_LT8912B(void) override;
+    Panel_LT8912B(const Panel_LT8912B&) = delete;
+    Panel_LT8912B& operator=(const Panel_LT8912B&) = delete;
 
     bool init(bool use_reset) override;
+    // Releases the bus only. The DPI panel stays and is not deleted later,
+    // because deleting it reads the DSI bus that is gone by then.
+    void releaseBus(void) override;
     void waitDisplay(void) override;
     bool displayBusy(void) override { return false; }
     void display(uint_fast16_t x, uint_fast16_t y, uint_fast16_t w, uint_fast16_t h) override;
@@ -103,8 +111,28 @@ namespace lgfx
     const config_detail_t& config_detail(void) const { return _config_detail; }
     void config_detail(const config_detail_t& config_detail) { _config_detail = config_detail; }
 
-    esp_lcd_panel_handle_t getPanelHandle(void) const { return _panel_handle; }
-    void* getFrameBuffer(size_t index = 0) const { return index < 3 ? _frame_buffers[index] : nullptr; }
+    using Panel_FrameBufferBase::getBuffer;
+    void* getBuffer(size_t index) const override { return (index < 3) ? _frame_buffers[index] : nullptr; }
+    size_t getBufferCount(void) const override
+    {
+      size_t count = 0;
+      while (count < 3 && _frame_buffers[count] != nullptr) { ++count; }
+      return count;
+    }
+    bool setDrawBufferIndex(size_t index) override { return _set_draw_buffer(index); }
+    bool setVisibleBufferIndex(size_t index) override;
+    size_t getVisibleBufferIndex(void) const override { return (getPanelHandle() != nullptr && getBufferCount() > 0) ? _visible_buffer : static_cast<size_t>(-1); }
+
+    // Choose the scanned buffer only with setVisibleBufferIndex. Driving it through IDF directly desynchronizes that index.
+    // Do not register DPI event callbacks on this handle via esp_lcd_dpi_panel_register_event_callbacks() while using
+    // setVisibleBufferIndex() or waitDisplay(): it overwrites the internal callback and makes synchronous waits time out (~100 ms).
+    // nullptr unless init() succeeded (a panel kept after a failed delete is not exposed).
+    // The handle is owned by this panel: do not delete it. The destructor deletes it and frees the frame buffers.
+    // Copies started on this handle from your own buffer (esp_lcd_panel_draw_bitmap with DMA2D) must finish
+    // before the panel is destroyed.
+    esp_lcd_panel_handle_t getPanelHandle(void) const { return (_lines_buffer != nullptr) ? _panel_handle : nullptr; }
+    // Same as getBuffer(index); use getBuffer in new code.
+    void* getFrameBuffer(size_t index = 0) const { return getBuffer(index); }
 
     Bus_DSI* getBusDSI(void) const
     {
@@ -119,10 +147,6 @@ namespace lgfx
     bool init_panel(Bus_DSI* bus);
     bool setup_framebuffer(void);
     void release_panel(void);
-
-    static bool on_refresh_done(esp_lcd_panel_handle_t panel,
-                                esp_lcd_dpi_panel_event_data_t* edata,
-                                void* user_ctx);
 
     const uint8_t* getInitCommands(uint8_t listno) const override
     {
@@ -246,7 +270,17 @@ namespace lgfx
     bool _i2c_port_owned = false; // this panel opened the lgfx::i2c port below and closes it on release
     int _i2c_port_opened = 0;
     void* _frame_buffers[3] = {};
-    SemaphoreHandle_t _refresh_done_sem = nullptr;
+    // Freed only after DPI delete succeeds. A failed delete leaves the ISR, so this stays.
+    // A failed register leaves this allocated and _refresh_bound false, so the switch does not run.
+    // The ISR is the DMA-done path after it starts scanning cur_fb_index, except IDF
+    // without on_frame_buf_complete (5.5.0-5.5.4, 6.0.0-6.0.2) built for P4 rev3+,
+    // where the notice is VSYNC and the previous buffer may still be scanned.
+    dpi_refresh_ctx_t* _refresh_ctx = nullptr;
+    bool _refresh_bound = false;
+    // Set by releaseBus() while the DPI panel exists. Never cleared: that panel is never deleted.
+    bool _dpi_bus_released = false;
+    size_t _visible_buffer = 0;
+    uint8_t _visible_waits_left = 0;
   };
 
 //----------------------------------------------------------------------------

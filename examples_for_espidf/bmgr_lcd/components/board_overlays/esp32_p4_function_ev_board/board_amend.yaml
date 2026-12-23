@@ -1,0 +1,3 @@
+apply:
+  - board_devices.yaml
+  - sdkconfig.defaults.board

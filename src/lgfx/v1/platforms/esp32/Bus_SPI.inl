@@ -632,6 +632,21 @@ namespace lgfx
       _clkdiv_read = FreqToClockDiv(freq_apb, _cfg.freq_read);
       clkdiv_write = FreqToClockDiv(freq_apb, _cfg.freq_write);
       _clkdiv_write = clkdiv_write;
+#if defined ( LGFX_PSRAM_DMA_CAPABLE ) && defined ( CONFIG_SPIRAM_MODE_QUAD )
+ #if defined ( CONFIG_SPIRAM_SPEED )
+      constexpr uint32_t psram_mhz = CONFIG_SPIRAM_SPEED;
+ #else
+      constexpr uint32_t psram_mhz = 40;   // speed unknown: assume the slower setting
+ #endif
+      // The limit is the SPI bit rate (output clock x data lines) at half the PSRAM clock in MHz:
+      // 40 Mbit/s (5 MB/s) for 80 MHz quad PSRAM. The divided output clock is compared, not the requested one.
+      uint32_t write_hz = freq_apb;
+      if (!(clkdiv_write & SPI_CLK_EQU_SYSCLK))
+      {
+        write_hz = freq_apb / (VALUE_GET_FIELD(clkdiv_write, SPI_CLKDIV_PRE) + 1u) / (VALUE_GET_FIELD(clkdiv_write, SPI_CLKCNT_N) + 1u);
+      }
+      _psram_dma_rate_ok = write_hz <= psram_mhz * 500000u / (_is_quad_spi ? 4u : 1u);
+#endif
       dc_control(true);
       pinMode(_cfg.pin_dc, pin_mode_t::output);
     }
@@ -1081,7 +1096,7 @@ namespace lgfx
         if (esp_ptr_external_ram(data))
         {
           uint32_t head = (uint32_t)(-(intptr_t)data) & (dma_ext_align - 1);
-          if (!_psram_dma_ok || head >= length || length - head < dma_ext_align) { writeBytes(data, length, dc, false); return; }
+          if (!use_psram_dma() || head >= length || length - head < dma_ext_align) { writeBytes(data, length, dc, false); return; }
           // Write back before the head goes out: a write-back between the head and the DMA (up to
           // ~0.6 ms for a dirty 300 KB sprite on ESP32-P4) stalls the bus mid-transfer, at a byte
           // offset set by the buffer address rather than by pixel boundaries. Panels that buffer
@@ -1275,6 +1290,19 @@ label_start:
 
   }
 
+  void Bus_SPI::write_bytes_by_register(const uint8_t* data, uint32_t length)
+  {
+    // A longer non-DMA writeBytes copies through the flip buffer. Stage each piece so the
+    // word-rounded register copy stays in bounds.
+    for (uint32_t pos = 0; pos < length; pos += 64)
+    {
+      uint32_t piece[16];
+      uint32_t n = std::min<uint32_t>(length - pos, sizeof(piece));
+      memcpy(piece, data + pos, n);
+      writeBytes((const uint8_t*)piece, n, true, false);
+    }
+  }
+
   void Bus_SPI::addDMAQueue(const uint8_t* data, uint32_t length)
   {
     if (!_cfg.dma_channel)
@@ -1286,12 +1314,16 @@ label_start:
     // Drain queued descriptors before CPU output: writeBytes() may reuse their flip buffer.
     if (!heap_capable_dma(data)
 #if defined ( LGFX_PSRAM_DMA_CAPABLE )
-     || (!_psram_dma_ok && esp_ptr_external_ram(data))
+     || (!use_psram_dma() && esp_ptr_external_ram(data))
 #endif
        )
     {
       execDMAQueue();
       wait();
+#if defined ( LGFX_PSRAM_DMA_CAPABLE )
+      // A getDMABuffer() buffer the caller is about to queue may share the flip buffer.
+      if (esp_ptr_external_ram(data)) { write_bytes_by_register(data, length); return; }
+#endif
       writeBytes(data, length, true, false);
       return;
     }
@@ -1354,6 +1386,25 @@ label_start:
     // Unused on targets that start the queue some other way.
     __attribute__((unused)) dma_desc_t* first = &_dma_queue[0];
 #if defined ( LGFX_PSRAM_DMA_CAPABLE )
+    // The queue may have been built at a slower clock (setClock between transactions). If external RAM
+    // may not go to the DMA now and any descriptor holds it, the whole queue goes by the CPU, in order.
+    if (!use_psram_dma())
+    {
+      bool has_ext = false;
+      for (auto d = first; d; d = (dma_desc_t*)d->next)
+      {
+        if (d->buffer && esp_ptr_external_ram(d->buffer)) { has_ext = true; break; }
+      }
+      if (has_ext)
+      {
+        for (auto d = first; d; d = (dma_desc_t*)d->next)
+        {
+          if (d->buffer) { write_bytes_by_register((const uint8_t*)d->buffer, d->dw0.length); }
+        }
+        _dma_queue_bytes = 0;
+        return;
+      }
+    }
     // If the first descriptor is in external RAM, align its start to a DMA block boundary (same reason as writeBytes).
     // The head is sent by the CPU and the descriptor's start and length are trimmed. A short descriptor is sent whole by the CPU.
     for (;;)
@@ -1362,19 +1413,10 @@ label_start:
       if (!buf || !esp_ptr_external_ram(buf)) { break; }
       uint32_t head = (uint32_t)(-(intptr_t)buf) & (dma_ext_align - 1);
       uint32_t len = first->dw0.length;
-      if (_psram_dma_ok && head == 0 && len >= dma_ext_align) { break; }
-      if (!_psram_dma_ok || head >= len || len - head < dma_ext_align)   // a short descriptor goes whole to the CPU
+      if (use_psram_dma() && head == 0 && len >= dma_ext_align) { break; }
+      if (!use_psram_dma() || head >= len || len - head < dma_ext_align)   // a short descriptor goes whole to the CPU
       {
-        // Send in register-sized pieces: a longer non-DMA writeBytes copies through
-        // the flip buffer, which a later queued getDMABuffer() buffer may share.
-        // Stage each piece so the word-rounded register copy stays in bounds.
-        for (uint32_t pos = 0; pos < len; pos += 64)
-        {
-          uint32_t piece[16];
-          uint32_t n = std::min<uint32_t>(len - pos, sizeof(piece));
-          memcpy(piece, buf + pos, n);
-          writeBytes((const uint8_t*)piece, n, true, false);
-        }
+        write_bytes_by_register(buf, len);
         _dma_queue_bytes -= len;
         if (first->dw0.suc_eof) { _dma_queue_bytes = 0; return; }   // everything was sent by the CPU
         first = (dma_desc_t*)first->next;

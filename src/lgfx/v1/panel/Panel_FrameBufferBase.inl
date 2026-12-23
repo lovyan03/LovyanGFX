@@ -95,6 +95,33 @@ namespace lgfx
     return true;
   }
 
+  void Panel_FrameBufferBase::_assign_lines_buffer(uint8_t* fb)
+  {
+    // Use the size recorded at allocation. A later change to _cfg must not walk past it.
+    for (uint16_t y = 0; y < _fb_lines; ++y) {
+      _lines_buffer[y] = fb;
+      fb += _fb_stride;
+    }
+  }
+
+  bool Panel_FrameBufferBase::_set_draw_buffer(size_t index)
+  {
+    if (_lines_buffer == nullptr || index >= getBufferCount()) {
+      return false;
+    }
+    auto* fb = static_cast<uint8_t*>(getBuffer(index));
+    if (fb == nullptr) {
+      return false;
+    }
+    // Base display only. Panel_LT8912B::display submits the visible buffer when use_draw_bitmap is set.
+    Panel_FrameBufferBase::display(0, 0, 0, 0);
+    if (index != _draw_buffer) {
+      _assign_lines_buffer(fb);
+      _draw_buffer = index;
+    }
+    return true;
+  }
+
   void Panel_FrameBufferBase::setRotation(uint_fast8_t r)
   {
     r &= 7;

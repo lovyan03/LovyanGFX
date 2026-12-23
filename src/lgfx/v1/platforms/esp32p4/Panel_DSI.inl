@@ -25,8 +25,13 @@ Contributors:
 
 #include "../common.hpp"
 
+#include <algorithm>
+#include <type_traits>
+#include <esp_attr.h>
+#include <esp_heap_caps.h>
 #include <esp_lcd_panel_ops.h>
 #include <esp_lcd_panel_io.h>
+#include <freertos/idf_additions.h>
 #if __has_include(<esp_idf_version.h>)
  #include <esp_idf_version.h>
 #endif
@@ -36,6 +41,172 @@ namespace lgfx
  inline namespace v1
  {
 //----------------------------------------------------------------------------
+
+  // esp_lcd renamed on_refresh_done to on_frame_buf_complete (backported 5.5.5, 6.0.3, 6.1).
+  // Detect by member presence. Panel_LT8912B.inl (same translation unit) uses these too.
+  template <typename T, typename = void>
+  struct has_on_frame_buf_complete : std::false_type {};
+  template <typename T>
+  struct has_on_frame_buf_complete<T, decltype(void(&T::on_frame_buf_complete))> : std::true_type {};
+
+  template <typename T, typename Fn>
+  static void assign_refresh_done_callback(T& callbacks, Fn fn, std::true_type) { callbacks.on_frame_buf_complete = fn; }
+  template <typename T, typename Fn>
+  static void assign_refresh_done_callback(T& callbacks, Fn fn, std::false_type) { callbacks.on_refresh_done = fn; }
+
+  // Internal RAM. Free only after the DPI interrupt is gone. Until then a late ISR writes isr_core and Gives sem.
+  struct dpi_refresh_ctx_t {
+    SemaphoreHandle_t sem;
+    volatile int8_t isr_core; // -1 until the first ISR
+  };
+
+  // user_ctx is that block, not the panel. The ISR does not touch the panel.
+  static bool IRAM_ATTR dpi_on_refresh_done(esp_lcd_panel_handle_t, esp_lcd_dpi_panel_event_data_t*, void* user_ctx)
+  {
+    auto ctx = static_cast<dpi_refresh_ctx_t*>(user_ctx);
+    if (!ctx || !ctx->sem) {
+      return false;
+    }
+    ctx->isr_core = static_cast<int8_t>(xPortGetCoreID());
+    BaseType_t woken = pdFALSE;
+    xSemaphoreGiveFromISR(ctx->sem, &woken);
+    return woken == pdTRUE;
+  }
+
+  // A failed register keeps the block and leaves bound false, so the switch does not run.
+  // Re-init reuses the block. Free only when the semaphore was never created.
+  static void dpi_bind_refresh(esp_lcd_panel_handle_t handle, dpi_refresh_ctx_t*& ctx, bool& bound)
+  {
+    bound = false;
+    if (!ctx) {
+      auto mem = static_cast<dpi_refresh_ctx_t*>(heap_caps_malloc(sizeof(dpi_refresh_ctx_t), MALLOC_CAP_INTERNAL));
+      if (!mem) {
+        return;
+      }
+      mem->sem = xSemaphoreCreateBinary();
+      mem->isr_core = -1;
+      if (!mem->sem) {
+        heap_caps_free(mem);
+        return;
+      }
+      ctx = mem;
+    }
+    if (!handle || !ctx->sem) {
+      return;
+    }
+    ctx->isr_core = -1;
+    esp_lcd_dpi_panel_event_callbacks_t callbacks = {};
+    assign_refresh_done_callback(callbacks, dpi_on_refresh_done, has_on_frame_buf_complete<esp_lcd_dpi_panel_event_callbacks_t>{});
+    if (esp_lcd_dpi_panel_register_event_callbacks(handle, &callbacks, ctx) == ESP_OK) {
+      bound = true;
+    }
+  }
+
+  // Delete a DPI panel. The delete result alone decides; on failure the panel and its interrupt remain.
+  // IDF 6.x refuses the delete while DMA2D is enabled, so disable it first. Its result is not checked:
+  // it fails when DMA2D was never enabled, and the delete then goes on.
+  // A copy still pending from the public handle is the caller's to finish first: IDF 6.1 then fails
+  // both calls and the panel stays, but IDF 6.0 frees the copy and deletes the panel anyway.
+  static bool dpi_delete_panel(esp_lcd_panel_handle_t handle)
+  {
+  #if defined (ESP_IDF_VERSION_VAL) && (ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0))
+    (void)esp_lcd_dpi_panel_disable_dma2d(handle);
+  #endif
+    return esp_lcd_panel_del(handle) == ESP_OK;
+  }
+
+  // Only after the DPI panel is deleted: its ISR uses the block until then.
+  static void dpi_free_refresh(dpi_refresh_ctx_t*& ctx)
+  {
+    if (ctx) {
+      if (ctx->sem) {
+        vSemaphoreDelete(ctx->sem);
+      }
+      heap_caps_free(ctx);
+      ctx = nullptr;
+    }
+  }
+
+  // One wait only when this task is pinned to the core the ISR last ran on.
+  // Unpinned, not yet recorded, or another core: the first notice can still be the previous scan.
+  static int dpi_notice_count(const dpi_refresh_ctx_t* ctx)
+  {
+    if (ctx == nullptr || ctx->isr_core < 0) {
+      return 2;
+    }
+    const BaseType_t core = xTaskGetCoreID(nullptr);
+    if (core == tskNO_AFFINITY || static_cast<int8_t>(core) != ctx->isr_core) {
+      return 2;
+    }
+    return 1;
+  }
+
+  // `count` takes share one 100 ms budget. On timeout, left is how many notices are still due.
+  static bool dpi_take_notices(SemaphoreHandle_t sem, int count, uint8_t& left)
+  {
+    const TickType_t start = xTaskGetTickCount();
+    const TickType_t budget = pdMS_TO_TICKS(100);
+    for (int i = 0; i < count; ++i) {
+      const TickType_t elapsed = xTaskGetTickCount() - start;
+      const TickType_t remain = (elapsed >= budget) ? 0 : (budget - elapsed);
+      if (xSemaphoreTake(sem, remain) != pdTRUE) {
+        left = static_cast<uint8_t>(count - i);
+        return false;
+      }
+    }
+    left = 0;
+    return true;
+  }
+
+  // Non-virtual write-back: Panel_LT8912B::display also submits the scanned buffer.
+  static bool dpi_set_visible_buffer(Panel_FrameBufferBase& panel, size_t& visible, size_t index,
+                                      bool index_is_draw, esp_lcd_panel_handle_t handle,
+                                      dpi_refresh_ctx_t* ctx, bool bound, uint8_t& waits_left)
+  {
+    if (panel.getBufferCount() == 0 || handle == nullptr || index >= panel.getBufferCount()) {
+      return false;
+    }
+    void* fb = panel.getBuffer(index);
+    if (fb == nullptr) {
+      return false;
+    }
+    SemaphoreHandle_t sem = (bound && ctx) ? ctx->sem : nullptr;
+    // Timeout left notices for this index. Do not draw again. Flush only after they arrive.
+    if (waits_left > 0 && index == visible) {
+      if (sem == nullptr || !dpi_take_notices(sem, waits_left, waits_left)) {
+        return false;
+      }
+      if (index_is_draw) {
+        panel.Panel_FrameBufferBase::display(0, 0, 0, 0);
+      }
+      return true;
+    }
+    waits_left = 0;
+    if (index_is_draw) {
+      panel.Panel_FrameBufferBase::display(0, 0, 0, 0);
+    }
+    if (index == visible) {
+      return true;
+    }
+    if (sem == nullptr) {
+      return false;
+    }
+    const auto& cfg = panel.config();
+    if (esp_lcd_panel_draw_bitmap(handle, 0, 0, cfg.panel_width, cfg.panel_height, fb) != ESP_OK) {
+      return false;
+    }
+    // Drain after draw_bitmap. Its cache write-back takes a few ms, and a DMA-done
+    // IRQ in that window signals the old scan. Taking earlier returns while that scan runs.
+    (void)xSemaphoreTake(sem, 0);
+    const int waits = dpi_notice_count(ctx);
+    if (!dpi_take_notices(sem, waits, waits_left)) {
+      visible = index;
+      return false;
+    }
+    visible = index;
+    return true;
+  }
+
   bool Panel_DSI::init_panel(void)
   {
     auto bus = getBusDSI();
@@ -93,7 +264,7 @@ namespace lgfx
   #else
     dpi_config.pixel_format = LCD_COLOR_PIXEL_FORMAT_RGB565;
   #endif
-    dpi_config.num_fbs = 1; // drawing goes straight into this buffer; there is no page flip
+    dpi_config.num_fbs = _config_detail.fb_num;
     dpi_config.video_timing.h_size = _cfg.panel_width;
     dpi_config.video_timing.v_size = _cfg.panel_height;
     dpi_config.video_timing.hsync_back_porch  = _config_detail.hsync_back_porch;
@@ -122,9 +293,65 @@ namespace lgfx
     return color_depth_t::rgb565_nonswapped;
   }
 
+  Panel_DSI::~Panel_DSI(void)
+  {
+    release_panel();
+  }
+
+  void Panel_DSI::releaseBus(void)
+  {
+    if (_disp_panel_handle != nullptr) {
+      _dpi_bus_released = true;
+    }
+    Panel_FrameBufferBase::releaseBus();
+  }
+
+  // Keeps the DPI panel and what its interrupt uses when it cannot be stopped safely or deleted.
+  // Uses the bus and the light, so both must outlive the panel: declare the panel after them.
+  void Panel_DSI::release_panel(void)
+  {
+    // Aliases into the DPI panel's memory. Not usable after this, deleted or not.
+    for (auto& fb : _frame_buffers) {
+      fb = nullptr;
+    }
+    _config_detail.buffer = nullptr;
+    if (_disp_panel_handle != nullptr) {
+      bool lcd_off = false;
+      if (!_dpi_bus_released) {
+        // Turn the LCD off before its video stream stops. Removing the DPI clock from a panel that is
+        // still displaying leaves the liquid crystal undriven (seen as a fading, burn-in-like image).
+        if (_light) {
+          _light->setBrightness(0);
+        }
+        lcd_off = write_params(CMD_DISPOFF);
+        vTaskDelay(pdMS_TO_TICKS(20));
+        lcd_off = write_params(CMD_SLPIN) && lcd_off;
+        vTaskDelay(pdMS_TO_TICKS(120)); // ILI9881C: 120 ms to enter Sleep In after SLPIN
+      }
+      // If a command could not be sent, keep the video stream running rather than stop it.
+      // A sent command is not read back: this assumes the panel accepts standard DCS commands here.
+      if (!lcd_off || !dpi_delete_panel(_disp_panel_handle)) {
+        // The line table is ours only, not used by the interrupt.
+        if (_lines_buffer != nullptr) {
+          heap_free(_lines_buffer);
+          _lines_buffer = nullptr;
+        }
+        return;
+      }
+      _disp_panel_handle = nullptr;
+    }
+    dpi_free_refresh(_refresh_ctx);
+    _refresh_bound = false;
+    if (_lines_buffer != nullptr) {
+      heap_free(_lines_buffer);
+      _lines_buffer = nullptr;
+    }
+  }
+
   bool Panel_DSI::init(bool use_reset)
   {
-    if (_lines_buffer != nullptr) return false;
+    // A DPI panel left by a failed delete still holds its interrupt. Do not create another.
+    if (_lines_buffer != nullptr || _disp_panel_handle != nullptr) return false;
 
     if (!Panel_FrameBufferBase::init(use_reset))
     {
@@ -141,14 +368,52 @@ namespace lgfx
     if (reset_delay) {
       vTaskDelay(pdMS_TO_TICKS(reset_delay));
     }
+
+    _config_detail.fb_num = std::max<uint8_t>(1, std::min<uint8_t>(_config_detail.fb_num, 3));
+    for (auto& fb : _frame_buffers) {
+      fb = nullptr;
+    }
+    _config_detail.buffer = nullptr;
+
     if (init_dpi(bus) && init_panel())
     {
-        esp_lcd_dpi_panel_get_frame_buffer(_disp_panel_handle, 1, &(_config_detail.buffer));
+      // In ESP-IDF 5.x, esp_lcd_dpi_panel_get_frame_buffer reads one extra va_arg past the last output pointer (not read in 6.x).
+      esp_err_t ret;
+      switch (_config_detail.fb_num) {
+      case 1:
+        ret = esp_lcd_dpi_panel_get_frame_buffer(_disp_panel_handle, 1, &_frame_buffers[0],
+                                                 static_cast<void**>(nullptr));
+        break;
+      case 2:
+        ret = esp_lcd_dpi_panel_get_frame_buffer(_disp_panel_handle, 2, &_frame_buffers[0], &_frame_buffers[1],
+                                                 static_cast<void**>(nullptr));
+        break;
+      default:
+        ret = esp_lcd_dpi_panel_get_frame_buffer(_disp_panel_handle, 3, &_frame_buffers[0], &_frame_buffers[1],
+                                                 &_frame_buffers[2], static_cast<void**>(nullptr));
+        break;
+      }
+      bool ok = (ret == ESP_OK);
+      for (uint8_t i = 0; i < _config_detail.fb_num; ++i) {
+        if (_frame_buffers[i] == nullptr) {
+          ok = false;
+        }
+      }
+      if (ok) {
+        _config_detail.buffer = _frame_buffers[0];
+      } else {
+        for (auto& fb : _frame_buffers) {
+          fb = nullptr;
+        }
+      }
     }
 
     auto ptr = (uint8_t*)_config_detail.buffer;
 // printf ("ptr : %08x \n", (uintptr_t)ptr);
-    if (ptr == nullptr) { return false; }
+    if (ptr == nullptr) {
+      release_panel();
+      return false;
+    }
 
 
 //--------------------------------------------------------------------------------
@@ -159,20 +424,31 @@ namespace lgfx
     uint8_t** lineArray = (uint8_t**)heap_alloc_dma(la_size);
 
 // printf ("lineArray ptr : %08x \n", (uintptr_t)lineArray);
-    if ( nullptr == lineArray ) { return false; }
+    if ( nullptr == lineArray ) {
+      release_panel();
+      return false;
+    }
     memset(lineArray, 0, la_size);
 
-    const size_t line_length = ((_cfg.panel_width * _write_bits >> 3) + 3) & ~3;
-
     _lines_buffer = lineArray;
-
-    for (int y = 0; y < height; y ++)
-    {
-      lineArray[y] = ptr;
-      ptr = ptr + line_length;
+    _draw_buffer = 0;
+    _visible_buffer = 0;
+    _visible_waits_left = 0;
+    _fb_lines = static_cast<uint16_t>(_cfg.panel_height);
+    _fb_stride = ((_cfg.panel_width * _write_bits >> 3) + 3) & ~3;
+    _assign_lines_buffer(ptr);
+    if (getBufferCount() >= 2) {
+      dpi_bind_refresh(_disp_panel_handle, _refresh_ctx, _refresh_bound);
     }
 
     return true;
+  }
+
+  bool Panel_DSI::setVisibleBufferIndex(size_t index)
+  {
+    return dpi_set_visible_buffer(*this, _visible_buffer, index, index == _draw_buffer,
+                                  getPanelHandle(), _refresh_ctx, _refresh_bound,
+                                  _visible_waits_left);
   }
 
 //----------------------------------------------------------------------------
