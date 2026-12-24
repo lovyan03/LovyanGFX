@@ -33,8 +33,21 @@ Contributors:
  #include <driver/i2s_types.h>
 #elif __has_include(<driver/i2s_std.h>)
  #include <driver/i2s_std.h>
-#else
+#elif __has_include(<driver/i2s.h>)
  #include <driver/i2s.h>
+#else
+ // ESP-IDF 6+ removed legacy <driver/i2s.h> and no longer exposes esp_driver_i2s via the driver component.
+ // This bus accesses I2S registers directly and only needs i2s_port_t and I2S_NUM_* constants.
+ #ifndef LGFX_I2S_PORT_T_COMPAT
+  #define LGFX_I2S_PORT_T_COMPAT 1
+  typedef int i2s_port_t;
+ #endif
+ #ifndef I2S_NUM_0
+  #define I2S_NUM_0 0
+ #endif
+ #ifndef I2S_NUM_1
+  #define I2S_NUM_1 1
+ #endif
 #endif
 
 #include "../../Bus.hpp"
