@@ -167,13 +167,13 @@ namespace lgfx
   {
     (void)metrics;
     auto info = reinterpret_cast<const glcd_fontinfo_t*>(widthtbl);
+    if (!style->cp437 && (c >= 176) && (c <= pgm_read_byte(&info->end)))
+    {
+      c = (c + 1) & 255; // Handle 'classic' charset behavior
+    }
     if (c < pgm_read_byte(&info->start) || pgm_read_byte(&info->end) < c)
     {
       return drawCharDummy(gfx, x, y, this->width, this->height, style, filled_x);
-    }
-    if (!style->cp437 && (c >= 176))
-    {
-      c++; // Handle 'classic' charset behavior
     }
 
     c -= pgm_read_byte(&info->start);
@@ -357,12 +357,12 @@ namespace lgfx
     const int_fast16_t fontHeight = this->height;
 
     auto info = reinterpret_cast<const glcd_fontinfo_t*>(widthtbl);
+    if (!style->cp437 && (uniCode >= 176) && (uniCode <= info->end))
+    {
+      uniCode = (uniCode + 1) & 255; // Handle 'classic' charset behavior
+    }
     if (info->start > uniCode || uniCode > info->end) { return drawCharDummy(gfx, x, y, width, fontHeight, style, filled_x); }
 
-    if (!style->cp437 && (uniCode >= 176))
-    {
-      uniCode++; // Handle 'classic' charset behavior
-    }
     uniCode -= info->start;
     int_fast8_t w = (width + 7) >> 3;
     auto font_addr = (const uint8_t*) &chartbl[uniCode * w * fontHeight];
@@ -386,8 +386,9 @@ namespace lgfx
     const int_fast8_t bytesize = (this->width + 7) >> 3;
     const int_fast8_t fontHeight = this->height;
     const int_fast8_t fontWidth = (c < 0x0100) ? this->halfwidth : this->width;
-    auto it = std::lower_bound(this->indextbl, &this->indextbl[this->indexsize], c);
-    if (*it != c) return drawCharDummy(gfx, x, y, fontWidth, fontHeight, style, filled_x);
+    auto end = &this->indextbl[this->indexsize];
+    auto it = std::lower_bound(this->indextbl, end, c);
+    if (it == end || *it != c) return drawCharDummy(gfx, x, y, fontWidth, fontHeight, style, filled_x);
 
     const uint8_t* font_addr = &this->chartbl[std::distance(this->indextbl, it) * fontHeight * bytesize];
     return draw_char_bmp(gfx, x, y, style, font_addr, fontWidth, fontHeight, bytesize, 0);
