@@ -634,6 +634,7 @@ namespace lgfx
          : _panel(panel)
         {
             assert(_panel);
+            config(_panel->config());
             setTouch(_panel->getTouch());
         }
 
@@ -671,6 +672,13 @@ namespace lgfx
 
             if (0 < w && 0 < h)
             {
+                uint_fast8_t r = _internal_rotation;
+                if (r)
+                {
+                    if ((1u << r) & 0b10010110) { y = _height - (y + h); }
+                    if (r & 2)                  { x = _width  - (x + w); }
+                    if (r & 1) { std::swap(x, y);  std::swap(w, h); }
+                }
                 _range_mod.left   = std::min<int_fast16_t>(_range_mod.left  , x        );
                 _range_mod.right  = std::max<int_fast16_t>(_range_mod.right , x + w - 1);
                 _range_mod.top    = std::min<int_fast16_t>(_range_mod.top   , y        );
@@ -681,7 +689,8 @@ namespace lgfx
             uint16_t xs = _range_mod.left  & ~1; // Make even
             uint16_t ys = _range_mod.top   & ~1; // Make even
             uint16_t xe = _range_mod.right  | 1;
-            uint16_t ye = _range_mod.bottom | 1;
+            uint16_t ye = std::min<int_fast16_t>(_range_mod.bottom | 1, _cfg.panel_height - 1);
+            if (ys > ye) return;
 
             uint16_t w1 = xe - xs + 1 ; // Corrected width
             uint16_t h1 = ye - ys + 1;  // Corrected height
@@ -691,7 +700,6 @@ namespace lgfx
             _panel->setWindow(xs, ys, xe, ye);
             uint8_t bpp = _write_bits >> 3; // bytes per pixel
             size_t wb = w1 * bpp; // bytes per line
-            size_t stride = _cfg.panel_width * bpp; // bytes per line in framebuffer
             auto bus = _panel->getBus();
             uint8_t* buf[2];
             buf[0] = bus->getDMABuffer(wb);
@@ -723,13 +731,12 @@ namespace lgfx
             }
 
             _panel->start_qspi();
-            int fbpos = ys * stride + (xs * bpp);
+            size_t x_ofs = xs * bpp;
 
-            for( int i = 0; i < h1; i++)
+            for (int i = 0; i < h1; i++)
             {
-                auto lb = buf[i & 1];//s->getDMABuffer(wb);
-                memcpy(lb,  &_frame_buffer[fbpos], wb);
-                fbpos += stride; // next line
+                auto lb = buf[i & 1];
+                memcpy(lb, _lines_buffer[ys + i] + x_ofs, wb);
                 bus->writeBytes(lb, wb, false, true);
             }
 //*/
