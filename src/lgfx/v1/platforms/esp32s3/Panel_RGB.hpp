@@ -110,6 +110,13 @@ namespace lgfx
     const uint8_t* getInitCommands(uint8_t listno) const override;
   };
 
+  /// Smart Panlee ZX2D10GE01R-V4848 : 2.1inch round 480x480 knob display (ESP32-S3 + ST7701S)
+  struct Panel_ST7701_ZX2D10GE01R_V4848: public Panel_ST7701_Base
+  {
+  protected:
+    const uint8_t* getInitCommands(uint8_t listno) const override;
+  };
+
   struct Panel_GC9503 : public Panel_RGB
   {
     bool init(bool) override;
