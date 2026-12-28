@@ -24,6 +24,8 @@
 #include "platforms/esp32s3/Bus_Parallel8.inl"
 #include "platforms/esp32s3/Bus_RGB.inl"
 #include "platforms/esp32s3/Panel_RGB.inl"
+#include "platforms/esp32s31/Bus_RGB.inl"
+#include "platforms/esp32s31/Panel_RGB.inl"
 #include "platforms/arduino_default/Bus_SPI.inl"
 #include "platforms/arduino_default/Bus_Stream.inl"
 #include "platforms/arduino_default/common.inl"
