@@ -160,12 +160,11 @@ namespace lgfx
       _panel_sprite.setBuffer(buffer, w, h, &_write_conv);
       _img = _panel_sprite.getBuffer();
 
-      _sw = w;
-      _clip_r = w - 1;
-      _xpivot = w >> 1;
+      // The rotation is kept, so the clip rect and the scroll rect need the rotated size.
+      setRotation(getRotation());
 
-      _sh = h;
-      _clip_b = h - 1;
+      // pushRotated() and the like use the unrotated buffer, and so does the pivot.
+      _xpivot = w >> 1;
       _ypivot = h >> 1;
     }
 

@@ -874,6 +874,9 @@ namespace lgfx
     if(!colors) return rgb888_t(0,0,0);
     if(colors_count<=1) return colors[0]; // there's no point mapping to a single value, also avoid divide by zero
     float indexFloat = float(value-start) / float(end-start) * float(colors_count-1);
+    // Values outside of start..end take the nearest end color. The first test is also true for NaN (0/0 when value == start == end).
+    if( !(indexFloat > 0.0f) ) return colors[0];
+    if( indexFloat >= float(colors_count-1) ) return colors[colors_count-1];
     int32_t paletteIndex = int32_t(indexFloat/1);
     float distance = indexFloat - float(paletteIndex);
     const float min_precision = 0.00000011920928955078125; // std::numeric_limits<float>::epsilon()
