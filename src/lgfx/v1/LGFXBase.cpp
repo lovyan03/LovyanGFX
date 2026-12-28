@@ -1784,7 +1784,10 @@ namespace lgfx
     int32_t h  = _sh - abs(dy);
     if (w < 1 || h < 1)
     {
-      fillRect(_sx, _sy, _sw, _sh);
+      if (_sw < 1 || _sh < 1) return;
+      startWrite();
+      writeFillRectPreclipped(_sx, _sy, _sw, _sh);
+      endWrite();
       return;
     }
 
