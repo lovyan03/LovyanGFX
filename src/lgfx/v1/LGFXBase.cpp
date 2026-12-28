@@ -1782,9 +1782,12 @@ namespace lgfx
     setColor(_base_rgb888);
     int32_t w  = _sw - abs(dx);
     int32_t h  = _sh - abs(dy);
-    if (w < 0 || h < 0)
+    if (w < 1 || h < 1)
     {
-      writeFillRect(_sx, _sy, _sw, _sh);
+      if (_sw < 1 || _sh < 1) return;
+      startWrite();
+      writeFillRectPreclipped(_sx, _sy, _sw, _sh);
+      endWrite();
       return;
     }
 
@@ -1794,10 +1797,7 @@ namespace lgfx
     int32_t dst_y = src_y + dy;
 
     startWrite();
-    if (w && h)
-    {
-      _panel->copyRect(dst_x, dst_y, w, h, src_x, src_y);
-    }
+    _panel->copyRect(dst_x, dst_y, w, h, src_x, src_y);
 
     int_fast16_t sx = _sx;
     if (dy != 0)
