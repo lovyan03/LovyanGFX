@@ -1337,7 +1337,7 @@ label_start:
     if (_dma_queue_capacity < new_size)
     {
       _dma_queue_capacity = new_size + 8;
-      auto new_queue = (dma_desc_t*)heap_caps_malloc(sizeof(dma_desc_t) * _dma_queue_capacity, MALLOC_CAP_DMA);
+      auto new_queue = (dma_desc_t*)heap_caps_aligned_alloc(alignof(dma_desc_t), sizeof(dma_desc_t) * _dma_queue_capacity, MALLOC_CAP_DMA);
       if (index)
       {
         memcpy(new_queue, _dma_queue, sizeof(dma_desc_t) * index);
@@ -1739,7 +1739,7 @@ label_start:
   {
     if (_dmadesc) heap_caps_free(_dmadesc);
     _dmadesc_size = len;
-    _dmadesc = (dma_desc_t*)heap_caps_malloc(sizeof(dma_desc_t) * len, MALLOC_CAP_DMA);
+    _dmadesc = (dma_desc_t*)heap_caps_aligned_alloc(alignof(dma_desc_t), sizeof(dma_desc_t) * len, MALLOC_CAP_DMA);
   }
 
   void Bus_SPI::_spi_dma_reset(void)
@@ -1859,7 +1859,7 @@ label_start:
     {
       if (_sct_desc) { heap_caps_free(_sct_desc); _sct_desc = nullptr; }
       if (_sct_conf) { heap_caps_free(_sct_conf); _sct_conf = nullptr; }
-      _sct_desc = (dma_desc_t*)heap_caps_malloc(sizeof(dma_desc_t) * need, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+      _sct_desc = (dma_desc_t*)heap_caps_aligned_alloc(alignof(dma_desc_t), sizeof(dma_desc_t) * need, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
       _sct_conf = (uint32_t*)heap_caps_malloc(sct_conf_bytes * ((need >> 1) + 1), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
       if (!_sct_desc || !_sct_conf) { _sct_desc_capacity = 0; return false; }
       _sct_desc_capacity = need;
@@ -1904,7 +1904,7 @@ label_start:
     {
       if (_sct_desc) { heap_caps_free(_sct_desc); _sct_desc = nullptr; }
       if (_sct_conf) { heap_caps_free(_sct_conf); _sct_conf = nullptr; }
-      _sct_desc = (dma_desc_t*)heap_caps_malloc(sizeof(dma_desc_t) * need, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+      _sct_desc = (dma_desc_t*)heap_caps_aligned_alloc(alignof(dma_desc_t), sizeof(dma_desc_t) * need, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
       _sct_conf = (uint32_t*)heap_caps_malloc(sct_conf_bytes * ((need >> 1) + 1), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
       if (!_sct_desc || !_sct_conf) { _sct_desc_capacity = 0; return false; }
       _sct_desc_capacity = need;
