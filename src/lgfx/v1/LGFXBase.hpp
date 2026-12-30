@@ -339,13 +339,13 @@ namespace lgfx
 
     LGFX_INLINE_T void setScrollRect(int32_t x, int32_t y, int32_t w, int32_t h, const T& color) { setBaseColor(color); setScrollRect(x, y, w, h); }
 
-    LGFX_INLINE_T void writePixels(const T*        data, int32_t len           ) { auto pc = create_pc_fast(data      ); _panel->writePixels(&pc, len, false); }
-    LGFX_INLINE   void writePixels(const uint16_t* data, int32_t len, bool swap) { auto pc = create_pc_fast(data, swap); _panel->writePixels(&pc, len, false); }
-    LGFX_INLINE   void writePixels(const void*     data, int32_t len, bool swap) { auto pc = create_pc_fast(data, swap); _panel->writePixels(&pc, len, false); }
+    LGFX_INLINE_T void writePixels(const T*        data, int32_t len           ) { if (len < 1) return; auto pc = create_pc_fast(data      ); _panel->writePixels(&pc, len, false); }
+    LGFX_INLINE   void writePixels(const uint16_t* data, int32_t len, bool swap) { if (len < 1) return; auto pc = create_pc_fast(data, swap); _panel->writePixels(&pc, len, false); }
+    LGFX_INLINE   void writePixels(const void*     data, int32_t len, bool swap) { if (len < 1) return; auto pc = create_pc_fast(data, swap); _panel->writePixels(&pc, len, false); }
 
-    LGFX_INLINE_T void writePixelsDMA(const T*        data, int32_t len           ) { auto pc = create_pc_fast(data      ); _panel->writePixels(&pc, len, true); }
-    LGFX_INLINE   void writePixelsDMA(const uint16_t* data, int32_t len, bool swap) { auto pc = create_pc_fast(data, swap); _panel->writePixels(&pc, len, true); }
-    LGFX_INLINE   void writePixelsDMA(const void*     data, int32_t len, bool swap) { auto pc = create_pc_fast(data, swap); _panel->writePixels(&pc, len, true); }
+    LGFX_INLINE_T void writePixelsDMA(const T*        data, int32_t len           ) { if (len < 1) return; auto pc = create_pc_fast(data      ); _panel->writePixels(&pc, len, true); }
+    LGFX_INLINE   void writePixelsDMA(const uint16_t* data, int32_t len, bool swap) { if (len < 1) return; auto pc = create_pc_fast(data, swap); _panel->writePixels(&pc, len, true); }
+    LGFX_INLINE   void writePixelsDMA(const void*     data, int32_t len, bool swap) { if (len < 1) return; auto pc = create_pc_fast(data, swap); _panel->writePixels(&pc, len, true); }
 
     LGFX_INLINE_T void pushPixels(T*              data, int32_t len           ) { startWrite(); writePixels(data, len      ); endWrite(); }
     LGFX_INLINE   void pushPixels(const uint16_t* data, int32_t len, bool swap) { startWrite(); writePixels(data, len, swap); endWrite(); }
@@ -377,6 +377,7 @@ namespace lgfx
     LGFX_INLINE_T
     void writeIndexedPixels(const uint8_t* data, T* palette, int32_t len, uint8_t depth = 8)
     {
+      if (len < 1) return;
       auto src_depth = (color_depth_t)(depth | color_depth_t::has_palette);
       auto pc = create_pc_fast(data, palette, src_depth);
       _panel->writePixels(&pc, len, false);

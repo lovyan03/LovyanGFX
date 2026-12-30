@@ -177,8 +177,11 @@ namespace lgfx
         {
           effector(x + i, y, buf[i]);
         } while (++i < w);
-        writeImage(x, y, w, 1, &pc_write, true);
+        writeImage(x, y, w, 1, &pc_write, false);
         pc_write.src_x32 = 0;
+        // readRect and writeImage turn the steps in place when the target is rotated.
+        pc_read.src_x32_add = pc_write.src_x32_add = 1 << pixelcopy_t::FP_SCALE;
+        pc_read.src_y32_add = pc_write.src_y32_add = 0;
       } while (++y < ye);
       endWrite();
     }

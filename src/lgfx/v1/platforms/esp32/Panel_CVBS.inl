@@ -47,9 +47,26 @@ Inspiration Sources:
  #include <esp_chip_info.h>
 #endif
 
+#if __has_include(<esp_idf_version.h>)
+ #include <esp_idf_version.h>
+#endif
+
+#if __has_include(<esp_intr_alloc.h>)
+ #include <esp_intr_alloc.h>
+#endif
+
 #if __has_include(<driver/i2s_std.h>)
  #include <driver/i2s_std.h>
  #define LGFX_I2S_STD_ENABLED
+#elif defined (ESP_IDF_VERSION_VAL)
+ #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
+  // On ESP-IDF 5+, use the LL DAC and 1-arg rtc_clk_apll_enable() path even if
+  // esp_driver_i2s is not in the include path (Panel_CVBS accesses I2S0 registers directly).
+  #define LGFX_I2S_STD_ENABLED
+ #endif
+#endif
+
+#if defined (LGFX_I2S_STD_ENABLED)
  #if __has_include (<hal/dac_ll.h>)
   #include <hal/dac_types.h>
   #include <hal/dac_ll.h>

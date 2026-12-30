@@ -874,6 +874,9 @@ namespace lgfx
     if(!colors) return rgb888_t(0,0,0);
     if(colors_count<=1) return colors[0]; // there's no point mapping to a single value, also avoid divide by zero
     float indexFloat = float(value-start) / float(end-start) * float(colors_count-1);
+    // Values outside of start..end take the nearest end color. The first test is also true for NaN (0/0 when value == start == end).
+    if( !(indexFloat > 0.0f) ) return colors[0];
+    if( indexFloat >= float(colors_count-1) ) return colors[colors_count-1];
     int32_t paletteIndex = int32_t(indexFloat/1);
     float distance = indexFloat - float(paletteIndex);
     const float min_precision = 0.00000011920928955078125; // std::numeric_limits<float>::epsilon()
@@ -1005,7 +1008,6 @@ namespace lgfx
 
     constexpr float PixelAlphaGain = 255.0f;
 
-    setClipRect( x0, y0, x1 - x0 + 1, y1 - y0 + 1 );
     startWrite();
 
     // Establish x start and y start
@@ -1066,7 +1068,6 @@ namespace lgfx
     }
 
     endWrite();
-    clearClipRect();
   }
 
   void LGFXBase::draw_wedgeline(float ax, float ay, float bx, float by, float ar, float br, const uint32_t fg_color)
@@ -1781,9 +1782,12 @@ namespace lgfx
     setColor(_base_rgb888);
     int32_t w  = _sw - abs(dx);
     int32_t h  = _sh - abs(dy);
-    if (w < 0 || h < 0)
+    if (w < 1 || h < 1)
     {
-      writeFillRect(_sx, _sy, _sw, _sh);
+      if (_sw < 1 || _sh < 1) return;
+      startWrite();
+      writeFillRectPreclipped(_sx, _sy, _sw, _sh);
+      endWrite();
       return;
     }
 
@@ -1793,10 +1797,7 @@ namespace lgfx
     int32_t dst_y = src_y + dy;
 
     startWrite();
-    if (w && h)
-    {
-      _panel->copyRect(dst_x, dst_y, w, h, src_x, src_y);
-    }
+    _panel->copyRect(dst_x, dst_y, w, h, src_x, src_y);
 
     int_fast16_t sx = _sx;
     if (dy != 0)
