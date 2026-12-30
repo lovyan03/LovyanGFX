@@ -85,6 +85,7 @@ jobs:
           - { board: teensy41, platform-version: default, ... }
           - { board: teensy35, platform-version: default, ... }
           - { board: native, platform-version: portduino, ... }
+          - { board: esp32-s31, platform-version: default, ... }
 
       fail-fast: false
 

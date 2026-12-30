@@ -72,6 +72,7 @@ jobs:
           - { board: esp32,    platform: esp32, platform-version: latest, platform-url: 'https://espressif.github.io/arduino-esp32/package_esp32_index.json', archi: esp32, ... }
           - { board: esp32s2,  platform: esp32, platform-version: latest, platform-url: 'https://espressif.github.io/arduino-esp32/package_esp32_index.json', archi: esp32, ... }
           - { board: esp32s3,  platform: esp32, platform-version: latest, platform-url: 'https://espressif.github.io/arduino-esp32/package_esp32_index.json', archi: esp32, ... }
+          - { board: esp32s31, platform: esp32, platform-version: latest, platform-url: 'https://espressif.github.io/arduino-esp32/package_esp32_index.json', archi: esp32, ... }
           # Note: esp32c2 disabled because it is missing the bootloader unless Arduino is used as an esp-idf component
           # - { board: esp32c2,  platform: esp32, platform-version: latest, platform-url: 'https://espressif.github.io/arduino-esp32/package_esp32_index.json', archi: esp32, ... }
           - { board: esp32c3,  platform: esp32, platform-version: latest, platform-url: 'https://espressif.github.io/arduino-esp32/package_esp32_index.json', archi: esp32, ... }
@@ -104,4 +105,3 @@ jobs:
           sketch-names: ${{ env.SKETCH_NAME }}
           #sketches-exclude: ${{ matrix.sketches-exclude }}
           debug-compile: true
-
