@@ -56,6 +56,7 @@ Contributors:
 #include "v1/panel/Panel_ST77961.hpp"
 #include "v1/panel/Panel_ST77916.hpp"
 #include "v1/panel/Panel_SharpLCD.hpp"
+#include "v1/panel/Panel_SPI2HDMI.hpp"
 
 // AMOLED
 #include "v1/panel/Panel_SH8601Z.hpp"
