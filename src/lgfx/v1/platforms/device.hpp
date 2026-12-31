@@ -64,6 +64,14 @@ Contributors:
   #include "esp32/Bus_Parallel8.hpp"
   #include "esp32/Bus_HUB75.hpp"
 
+ #elif defined (CONFIG_IDF_TARGET_ESP32S31)
+
+  #include "esp32/Light_PWM.hpp"
+  #include "esp32/Bus_SPI.hpp"
+  #include "esp32/Bus_I2C.hpp"
+  #include "esp32s31/Bus_RGB.hpp"
+  #include "esp32s31/Panel_RGB.hpp"
+
  #else
   // Any other chip gets the buses every one of them carries; a parallel bus is added
   // only once its peripheral has been checked on that chip.
