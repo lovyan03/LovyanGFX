@@ -41,13 +41,23 @@ namespace lgfx
     void wakeup(void) override {};
     void sleep(void) override {};
 
+    // Skips I2C reads while idle with pin_int >= 0 and INT high, and returns cached points
+    // for calls within min_poll_interval_ms of the last I2C read (transitions shorter than
+    // min_poll_interval_ms may not be observed).
     uint_fast8_t getTouchRaw(touch_point_t *tp, uint_fast8_t count) override;
 
   protected:
     enum
     {
-      max_touch_points = 10
+      max_touch_points = 10,
+      min_poll_interval_ms = 10,
     };
+    uint32_t _last_update = 0;
+    touch_point_t _last_points[max_touch_points] = {};
+    uint8_t _last_count = 0;
+    uint8_t _max_touches = 0;
+    bool _has_last_update = false;
+
     bool _readParams(uint16_t reg, uint8_t* read_data, size_t read_len);
     bool _read_fw_info(void);
   };
