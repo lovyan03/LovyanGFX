@@ -1975,6 +1975,13 @@ label_nextbyte: /// 次のデータを取得する;
   bool VLWfont::unloadFont(void)
   {
     _fontLoaded = false;
+    gCount     = 0;
+    yAdvance   = 0;
+    spaceWidth = 0;
+    ascent     = 0;
+    descent    = 0;
+    maxAscent  = 0;
+    maxDescent = 0;
     if (gUnicode)  { heap_free(gUnicode);  gUnicode  = nullptr; }
     if (gWidth)    { heap_free(gWidth);    gWidth    = nullptr; }
     if (gxAdvance) { heap_free(gxAdvance); gxAdvance = nullptr; }
@@ -1991,10 +1998,11 @@ label_nextbyte: /// 次のデータを取得する;
 
   bool VLWfont::getUnicodeIndex(uint16_t unicode, uint16_t *index) const
   {
-    if (gUnicode[gCount-1] < unicode) return false;
+    if (!gUnicode || !gCount || gUnicode[gCount - 1] < unicode) return false;
     auto poi = std::lower_bound(gUnicode, &gUnicode[gCount], unicode);
-    *index = std::distance(gUnicode, poi);
-    return (*poi == unicode);
+    if (poi == &gUnicode[gCount] || *poi != unicode) return false;
+    if (index) *index = std::distance(gUnicode, poi);
+    return true;
   }
 
   bool VLWfont::updateFontMetric(FontMetrics *metrics, uint16_t uniCode) const {
@@ -2027,10 +2035,16 @@ label_nextbyte: /// 次のデータを取得する;
 
 
   bool VLWfont::loadFont(DataWrapper* data) {
+    if (_fontData == data) { _fontData = nullptr; }
+    unloadFont();
+    if (data == nullptr) return false;
     _fontData = data;
     {
       uint32_t buf[6];
-      data->read((uint8_t*)buf, 6 * 4); // 24 Byte read
+      if (data->read((uint8_t*)buf, 6 * 4) < 6 * 4) { // 24 Byte read
+        unloadFont();
+        return false;
+      }
 
       gCount   = getSwap32(buf[0]); // glyph count in file
                 //getSwap32(buf[1]); // vlw encoder version - discard
@@ -2048,7 +2062,10 @@ label_nextbyte: /// 次のデータを取得する;
 
 //printf("LGFX:ascent:%d  descent:%d\r\n", ascent, descent);
 
-    if (!gCount) return false;
+    if (!gCount) {
+      unloadFont();
+      return false;
+    }
 
 //printf("LGFX:font count:%d\r\n", gCount);
 
@@ -2072,16 +2089,18 @@ label_nextbyte: /// 次のデータを取得する;
       || !gxAdvance
       || !gdX) {
 //printf("LGFX:can not alloc font table\r\n");
+      unloadFont();
       return false;
     }
-
-    _fontLoaded = true;
 
     size_t gNum = 0;
     _fontData->seek(24);  // headerPtr
     uint32_t buffer[7];
     do {
-      _fontData->read((uint8_t*)buffer, 7 * 4); // 28 Byte read
+      if (_fontData->read((uint8_t*)buffer, 7 * 4) < 7 * 4) { // 28 Byte read
+        unloadFont();
+        return false;
+      }
       uint16_t unicode = getSwap32(buffer[0]); // Unicode code point value
       uint32_t w = (uint8_t)getSwap32(buffer[2]); // Width of glyph
       if (gUnicode)   gUnicode[gNum]  = unicode;
@@ -2107,6 +2126,7 @@ label_nextbyte: /// 次のデータを取得する;
     } while (++gNum < gCount);
 
     yAdvance = maxAscent + maxDescent;
+    _fontLoaded = true;
 
 //printf("LGFX:maxDescent:%d\r\n", maxDescent);
     return true;

@@ -308,13 +308,13 @@ namespace lgfx
 // VLW font
   struct VLWfont : public RunTimeFont
   {
-    uint16_t gCount;     // Total number of characters
-    uint16_t yAdvance;   // Line advance
-    uint16_t spaceWidth; // Width of a space character
-    int16_t  ascent;     // Height of top of 'd' above baseline, other characters may be taller
-    int16_t  descent;    // Offset to bottom of 'p', other characters may have a larger descent
-    uint16_t maxAscent;  // Maximum ascent found in font
-    uint16_t maxDescent; // Maximum descent found in font
+    uint16_t gCount     = 0; // Total number of characters
+    uint16_t yAdvance   = 0; // Line advance
+    uint16_t spaceWidth = 0; // Width of a space character
+    int16_t  ascent     = 0; // Height of top of 'd' above baseline, other characters may be taller
+    int16_t  descent    = 0; // Offset to bottom of 'p', other characters may have a larger descent
+    uint16_t maxAscent  = 0; // Maximum ascent found in font
+    uint16_t maxDescent = 0; // Maximum descent found in font
 
     // These are for the metrics for each individual glyph (so we don't need to seek this in file and waste time)
     uint16_t* gUnicode  = nullptr;  //UTF-16 code, the codes are searched so do not need to be sequential
