@@ -26,6 +26,7 @@ Contributors:
 
 #include <driver/gpio.h>
 
+#undef LGFX_HAS_DRIVER_LEDC
 #if defined ( ARDUINO )
  #include <esp32-hal-ledc.h>
  #if __has_include(<esp_arduino_version.h>)
@@ -39,8 +40,13 @@ Contributors:
    #endif
   #endif
  #endif
-#else
+#elif __has_include(<driver/ledc.h>)
  #include <driver/ledc.h>
+ #define LGFX_HAS_DRIVER_LEDC 1
+#else
+ // On ESP-IDF 6+, the driver component does not require esp_driver_ledc.
+ // Allow builds without esp_driver_ledc to compile; init() reports an error and returns false.
+ #include <esp_log.h>
 #endif
 
 #if defined ( ARDUINO )
@@ -78,7 +84,7 @@ Contributors:
   #define LGFX_LEDCWRITE(pin_bl, pwm_channel, duty) ledcWrite(pwm_channel, duty)
  #endif
 
-#else // esp-idf
+#elif defined ( LGFX_HAS_DRIVER_LEDC ) // esp-idf
 
   #if SOC_LEDC_SUPPORT_HS_MODE
     #define LGFX_LEDC_SPEED_MODE LEDC_HIGH_SPEED_MODE
@@ -94,6 +100,8 @@ namespace lgfx
  inline namespace v1
  {
 //----------------------------------------------------------------------------
+
+#if defined ( ARDUINO ) || defined ( LGFX_HAS_DRIVER_LEDC )
 
   static constexpr const uint8_t PWM_BITS = 9;
 
@@ -176,9 +184,25 @@ namespace lgfx
 #endif
   }
 
+#else // esp-idf without esp_driver_ledc
+
+  bool Light_PWM::init(uint8_t)
+  {
+    ESP_LOGE("LGFX", "Light_PWM requires esp_driver_ledc (<driver/ledc.h> not available at build time).");
+    return false;
+  }
+
+  void Light_PWM::setBrightness(uint8_t)
+  {
+  }
+
+#endif
+
 
 //----------------------------------------------------------------------------
  }
 }
+
+#undef LGFX_HAS_DRIVER_LEDC
 
 #endif
